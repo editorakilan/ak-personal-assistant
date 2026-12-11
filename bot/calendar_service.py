@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -39,21 +40,33 @@ class CalendarService:
         token_file: Path,
         tz: ZoneInfo,
         timezone_name: str = "Asia/Kolkata",
+        credentials_json_env: str = "",
+        token_json_env: str = "",
     ) -> None:
         self.credentials_file = Path(credentials_file)
         self.token_file = Path(token_file)
         self.tz = tz
         self.timezone_name = timezone_name
+        self.credentials_json_env = credentials_json_env.strip()
+        self.token_json_env = token_json_env.strip()
+        self._cached_creds: Credentials | None = None
 
     def _load_credentials(self) -> Credentials | None:
-        creds: Credentials | None = None
-        if self.token_file.exists():
-            creds = Credentials.from_authorized_user_file(str(self.token_file), SCOPES)
+        creds: Credentials | None = self._cached_creds
+        if creds is None:
+            if self.token_file.exists():
+                creds = Credentials.from_authorized_user_file(str(self.token_file), SCOPES)
+            elif self.token_json_env:
+                creds = Credentials.from_authorized_user_info(json.loads(self.token_json_env), SCOPES)
+
         if creds and creds.valid:
+            self._cached_creds = creds
             return creds
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
-            self.token_file.write_text(creds.to_json(), encoding="utf-8")
+            self._cached_creds = creds
+            if self.token_file.exists():
+                self.token_file.write_text(creds.to_json(), encoding="utf-8")
             return creds
         return None
 
@@ -76,7 +89,13 @@ class CalendarService:
         description: str = "",
         location: str = "",
     ) -> dict[str, Any]:
-        if not self.credentials_file.exists() and not self.token_file.exists():
+        has_creds_source = (
+            self.credentials_file.exists()
+            or self.token_file.exists()
+            or bool(self.credentials_json_env)
+            or bool(self.token_json_env)
+        )
+        if not has_creds_source:
             return {
                 "ok": False,
                 "error": (

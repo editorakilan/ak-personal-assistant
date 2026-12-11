@@ -290,11 +290,11 @@ class ToolRegistry:
     def _call_contact(self, name: str) -> dict[str, Any]:
         if self.ctx.contacts is None:
             return {"ok": False, "error": "Contacts module is not initialized."}
-        if not self.ctx.contacts.contacts_path.exists():
+        if not self.ctx.contacts.is_configured:
             return {
                 "ok": False,
                 "error": (
-                    f"{self.ctx.contacts.contacts_path.name} not found. "
+                    f"{self.ctx.contacts.contacts_path.name} not found (and CONTACTS_JSON is not set). "
                     "Copy contacts.example.json to contacts.json first."
                 ),
             }

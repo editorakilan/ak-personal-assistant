@@ -37,15 +37,23 @@ def build_whatsapp_link(phone: str, text: str) -> str:
 
 
 class ContactsBook:
-    """Loads contacts.json and resolves contacts by name or Tamil/English aliases."""
+    """Loads contacts from contacts.json (or CONTACTS_JSON env var) and resolves aliases."""
 
-    def __init__(self, contacts_path: Path) -> None:
+    def __init__(self, contacts_path: Path, contacts_json_env: str = "") -> None:
         self.contacts_path = Path(contacts_path)
+        self.contacts_json_env = contacts_json_env.strip()
+
+    @property
+    def is_configured(self) -> bool:
+        return self.contacts_path.exists() or bool(self.contacts_json_env)
 
     def load_contacts(self) -> list[Contact]:
-        if not self.contacts_path.exists():
+        if self.contacts_path.exists():
+            raw = json.loads(self.contacts_path.read_text(encoding="utf-8"))
+        elif self.contacts_json_env:
+            raw = json.loads(self.contacts_json_env)
+        else:
             return []
-        raw = json.loads(self.contacts_path.read_text(encoding="utf-8"))
         contacts: list[Contact] = []
         for item in raw:
             if not isinstance(item, dict) or not item.get("name"):
@@ -91,10 +99,13 @@ async def send_contact_message(
     bot: Any | None = None,
 ) -> dict[str, Any]:
     """Send directly on Telegram if telegram_id exists, otherwise return wa.me link."""
-    if not book.contacts_path.exists():
+    if not book.is_configured:
         return {
             "ok": False,
-            "error": f"{book.contacts_path.name} not found. Copy contacts.example.json to {book.contacts_path.name} first.",
+            "error": (
+                f"{book.contacts_path.name} not found (and CONTACTS_JSON is not set). "
+                f"Copy contacts.example.json to {book.contacts_path.name} first."
+            ),
         }
 
     contact = book.find_contact(name)

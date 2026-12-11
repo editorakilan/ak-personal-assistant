@@ -63,6 +63,11 @@ class Settings:
     contacts_file: Path
     google_credentials_file: Path
     google_token_file: Path
+    database_url: str = ""
+    port: int | None = None
+    contacts_json_env: str = ""
+    google_credentials_json_env: str = ""
+    google_token_json_env: str = ""
 
     @property
     def tz(self) -> ZoneInfo:
@@ -97,6 +102,9 @@ def load_settings(env_path: str | Path | None = None, require_secrets: bool = Tr
     if default_mode not in VALID_MODES:
         default_mode = "tamil"
 
+    port_raw = os.getenv("PORT", "").strip()
+    port = int(port_raw) if port_raw else None
+
     return Settings(
         telegram_bot_token=token,
         telegram_chat_id=chat_id,
@@ -112,6 +120,11 @@ def load_settings(env_path: str | Path | None = None, require_secrets: bool = Tr
         contacts_file=Path(os.getenv("CONTACTS_FILE", "contacts.json")),
         google_credentials_file=Path(os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")),
         google_token_file=Path(os.getenv("GOOGLE_TOKEN_FILE", "token.json")),
+        database_url=os.getenv("DATABASE_URL", "").strip(),
+        port=port,
+        contacts_json_env=os.getenv("CONTACTS_JSON", "").strip(),
+        google_credentials_json_env=os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip(),
+        google_token_json_env=os.getenv("GOOGLE_TOKEN_JSON", "").strip(),
     )
 
 
@@ -124,6 +137,8 @@ def configure_logging(secrets: list[str] | None = None, level: int = logging.INF
     # Prevent httpx/httpcore from logging Telegram API URLs containing bot tokens
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
+    logging.getLogger("httpcore2").setLevel(logging.WARNING)
     logging.getLogger("apscheduler").setLevel(logging.INFO)
 
     redactor = SecretRedactingFilter(secrets or [])

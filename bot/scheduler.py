@@ -13,9 +13,10 @@ from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
+from sqlalchemy import create_engine
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 
-from bot.db import Database, Reminder
+from bot.db import Database, Reminder, build_sqlalchemy_engine_args
 
 logger = logging.getLogger(__name__)
 
@@ -94,14 +95,14 @@ async def fire_reminder_job(reminder_id: int, is_snooze: bool = False) -> None:
 class ReminderScheduler:
     """Manages APScheduler with SQLAlchemy SQLite job store."""
 
-    def __init__(self, scheduler_db_path: Path, db: Database, tz: ZoneInfo) -> None:
+    def __init__(self, scheduler_db_path: Path, db: Database, tz: ZoneInfo, database_url: str = "") -> None:
         self.scheduler_db_path = Path(scheduler_db_path)
-        self.scheduler_db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db = db
         self.tz = tz
 
-        sqlite_url = f"sqlite:///{self.scheduler_db_path.resolve().as_posix()}"
-        jobstores = {"default": SQLAlchemyJobStore(url=sqlite_url)}
+        store_url, engine_kwargs = build_sqlalchemy_engine_args(database_url, self.scheduler_db_path)
+        engine = create_engine(store_url, **engine_kwargs)
+        jobstores = {"default": SQLAlchemyJobStore(engine=engine)}
         job_defaults = {
             "coalesce": True,
             "max_instances": 1,

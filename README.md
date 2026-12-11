@@ -113,6 +113,35 @@ chmod +x run.sh
 
 ---
 
+## 24/7 Cloud Hosting (No Credit Card: Render Free + Supabase Free + cron-job.org)
+
+If you don't want to add any credit/debit card, you can host the bot 24/7 for **$0** using three no-card free services:
+
+1. **Free Postgres Database — [Supabase](https://supabase.com/)** (no card, keeps reminders/jobs/memory across restarts):
+   - Create a free project -> **Connect** -> copy the **Session pooler** or **Direct connection** PostgreSQL URI (`postgresql://...`).
+2. **Free Bot Hosting — [Render](https://render.com/)** (no card, 750 free hours/month):
+   - **New + -> Web Service** -> connect your GitHub repo.
+   - **Runtime:** Python 3
+   - **Build Command:** `pip install -r requirements.txt`
+   - **Start Command:** `python -m bot.main`
+   - **Instance Type:** **Free**
+   - **Health Check Path:** `/health`
+   - **Environment Variables:**
+     - `TELEGRAM_BOT_TOKEN` = your bot token
+     - `TELEGRAM_CHAT_ID` = your chat ID
+     - `GEMINI_API_KEY` = your AI Studio key
+     - `GEMINI_MODEL` = `gemini-3.5-flash-lite`
+     - `DATABASE_URL` = your Supabase PostgreSQL URI
+     - *(Optional)* `CONTACTS_JSON` = JSON string of your contacts array
+     - *(Optional)* `GOOGLE_TOKEN_JSON` = contents of `token.json`
+     *(Render sets `PORT` automatically, which starts the built-in `/health` HTTP server.)*
+3. **Free Keep-Alive — [cron-job.org](https://cron-job.org/)** (no card, prevents Render Free from sleeping after 15 min idle):
+   - Create a free cron job hitting `https://<your-render-app>.onrender.com/health` every **5 minutes** (this also pings Postgres so Supabase stays active).
+
+> **Important:** Stop the bot on your laptop before starting Render, since only one instance can poll Telegram with the same bot token at a time.
+
+---
+
 ## 24/7 Cloud Hosting (Option 1: Always-Free Linux VM)
 
 To keep the bot running 24/7 while travelling or when your laptop is off, deploy it to an **Always-Free Ubuntu VM**:
