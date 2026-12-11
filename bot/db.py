@@ -101,11 +101,19 @@ def build_sqlalchemy_engine_args(database_url: str | None, fallback_sqlite_path:
     engine_kwargs: dict[str, Any] = {"pool_pre_ping": True}
     host = (parsed.hostname or "").lower()
     is_local = host in ("localhost", "127.0.0.1", "::1")
-    use_ssl = sslmode in ("require", "verify-ca", "verify-full", "prefer") or (
-        sslmode is None and not is_local
-    )
-    if "pg8000" in parsed.scheme and use_ssl:
-        engine_kwargs["connect_args"] = {"ssl_context": ssl.create_default_context()}
+    if "pg8000" in parsed.scheme:
+        if sslmode in ("verify-full", "verify-ca"):
+            ctx = ssl.create_default_context()
+            if sslmode == "verify-ca":
+                ctx.check_hostname = False
+            engine_kwargs["connect_args"] = {"ssl_context": ctx}
+        elif sslmode in ("require", "prefer") or (sslmode is None and not is_local):
+            # Matches PostgreSQL libpq sslmode=require: encrypt traffic without
+            # failing on cloud poolers (e.g. Supabase) that use self-signed CA chains.
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            engine_kwargs["connect_args"] = {"ssl_context": ctx}
     return clean_url, engine_kwargs
 
 

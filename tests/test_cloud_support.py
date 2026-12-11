@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -23,14 +24,21 @@ def test_postgres_url_normalization_and_sslmode(tmp_path: Path):
     assert url_sqlite.startswith("sqlite:///")
     assert kwargs_sqlite == {}
 
-    # postgres:// with sslmode=require -> pg8000 + ssl_context
+    # postgres:// with sslmode=require -> pg8000 + encrypted TLS (CERT_NONE like libpq require)
     url_pg, kwargs_pg = build_sqlalchemy_engine_args(
         "postgres://user:pass@db.example.com:5432/postgres?sslmode=require",
         tmp_path / "a.db",
     )
     assert url_pg == "postgresql+pg8000://user:pass@db.example.com:5432/postgres"
-    assert "ssl_context" in kwargs_pg["connect_args"]
+    assert kwargs_pg["connect_args"]["ssl_context"].verify_mode == ssl.CERT_NONE
     assert kwargs_pg["pool_pre_ping"] is True
+
+    # verify-full enforces full certificate verification
+    _, kwargs_vf = build_sqlalchemy_engine_args(
+        "postgresql://user:pass@db.example.com:5432/postgres?sslmode=verify-full",
+        tmp_path / "a.db",
+    )
+    assert kwargs_vf["connect_args"]["ssl_context"].verify_mode == ssl.CERT_REQUIRED
 
     # postgresql:// on remote host without sslmode -> pg8000 + default SSL + pool_pre_ping
     url_pg2, kwargs_pg2 = build_sqlalchemy_engine_args(
