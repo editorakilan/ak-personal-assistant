@@ -49,6 +49,13 @@ def test_postgres_url_normalization_and_sslmode(tmp_path: Path):
     assert url_pg3 == "postgresql+pg8000://user:pass@localhost:5432/postgres"
     assert "connect_args" not in kwargs_pg3
 
+    # Unescaped '@' or '#' in password (e.g. Supabase password ending/containing '@')
+    url_pg4, _ = build_sqlalchemy_engine_args(
+        "postgresql://postgres.proj:my@pass#1@aws-1-ap-south-1.pooler.supabase.com:5432/postgres",
+        tmp_path / "a.db",
+    )
+    assert url_pg4 == "postgresql+pg8000://postgres.proj:my%40pass%231@aws-1-ap-south-1.pooler.supabase.com:5432/postgres"
+
 
 def test_contacts_and_calendar_env_fallbacks(tmp_path: Path):
     # Contacts loaded from CONTACTS_JSON env when file does not exist

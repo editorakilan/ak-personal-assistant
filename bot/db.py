@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import ssl
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import (
@@ -66,6 +67,23 @@ def build_sqlalchemy_engine_args(database_url: str | None, fallback_sqlite_path:
 
     if raw.startswith("sqlite"):
         return raw, {}
+
+    # Handle unescaped special chars (like '@', '#', '/', '?') inside DB passwords
+    # by matching the host[:port] right after the '@' separator.
+    scheme_sep = "://"
+    if scheme_sep in raw:
+        scheme, rest = raw.split(scheme_sep, 1)
+        m = re.match(r"^(.+)@([A-Za-z0-9.\-]+(?::\d+)?)(/.*|\?.*)?$", rest)
+        if m:
+            userinfo, hostinfo, suffix = m.group(1), m.group(2), m.group(3) or ""
+            if ":" in userinfo:
+                user, password = userinfo.split(":", 1)
+                safe_user = quote(unquote(user), safe="")
+                safe_pass = quote(unquote(password), safe="")
+                userinfo_clean = f"{safe_user}:{safe_pass}"
+            else:
+                userinfo_clean = quote(unquote(userinfo), safe="")
+            raw = f"{scheme}://{userinfo_clean}@{hostinfo}{suffix}"
 
     parsed = urlsplit(raw)
     query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
