@@ -32,14 +32,22 @@ def test_postgres_url_normalization_and_sslmode(tmp_path: Path):
     assert "ssl_context" in kwargs_pg["connect_args"]
     assert kwargs_pg["pool_pre_ping"] is True
 
-    # postgresql:// without sslmode -> pg8000 + pool_pre_ping
+    # postgresql:// on remote host without sslmode -> pg8000 + default SSL + pool_pre_ping
     url_pg2, kwargs_pg2 = build_sqlalchemy_engine_args(
         "postgresql://user:pass@db.example.com:5432/postgres",
         tmp_path / "a.db",
     )
     assert url_pg2 == "postgresql+pg8000://user:pass@db.example.com:5432/postgres"
-    assert "connect_args" not in kwargs_pg2
+    assert "ssl_context" in kwargs_pg2["connect_args"]
     assert kwargs_pg2["pool_pre_ping"] is True
+
+    # postgresql:// on localhost without sslmode -> no SSL required
+    url_pg3, kwargs_pg3 = build_sqlalchemy_engine_args(
+        "postgresql://user:pass@localhost:5432/postgres",
+        tmp_path / "a.db",
+    )
+    assert url_pg3 == "postgresql+pg8000://user:pass@localhost:5432/postgres"
+    assert "connect_args" not in kwargs_pg3
 
 
 def test_contacts_and_calendar_env_fallbacks(tmp_path: Path):

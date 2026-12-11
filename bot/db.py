@@ -81,7 +81,12 @@ def build_sqlalchemy_engine_args(database_url: str | None, fallback_sqlite_path:
         (parsed.scheme, parsed.netloc, parsed.path, urlencode(kept_pairs), parsed.fragment)
     )
     engine_kwargs: dict[str, Any] = {"pool_pre_ping": True}
-    if "pg8000" in parsed.scheme and sslmode in ("require", "verify-ca", "verify-full", "prefer"):
+    host = (parsed.hostname or "").lower()
+    is_local = host in ("localhost", "127.0.0.1", "::1")
+    use_ssl = sslmode in ("require", "verify-ca", "verify-full", "prefer") or (
+        sslmode is None and not is_local
+    )
+    if "pg8000" in parsed.scheme and use_ssl:
         engine_kwargs["connect_args"] = {"ssl_context": ssl.create_default_context()}
     return clean_url, engine_kwargs
 
