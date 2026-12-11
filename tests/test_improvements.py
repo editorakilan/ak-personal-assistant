@@ -451,3 +451,74 @@ async def test_security_callbacks_oauth_scope_and_prompt_injection_guards(tmp_pa
     )
     assert blocked["ok"] is False
     assert "Blocked" in blocked["error"]
+
+
+@pytest.mark.asyncio
+async def test_uploaded_audio_file_transcription_and_fresh_news_filtering(tmp_path: Path):
+    settings = make_settings(tmp_path)
+    db = Database(settings.database_path, tz=settings.tz)
+    scheduler = ReminderScheduler(settings.scheduler_db_path, db=db, tz=settings.tz)
+
+    # 1. Uploaded MP3 audio + M4A document audio
+    fake_client = FakeGeminiClient(
+        [
+            SimpleNamespace(text="Audio file transcript one", function_calls=[]),
+            SimpleNamespace(text="Okay noted", function_calls=[]),
+            SimpleNamespace(text="M4A document transcript", function_calls=[]),
+            SimpleNamespace(text="Okay noted", function_calls=[]),
+        ]
+    )
+    gemini = GeminiService(settings=settings, db=db, client=fake_client)
+    tools = ToolRegistry(ToolContext(db=db, scheduler=scheduler, tz=settings.tz, chat_id=settings.telegram_chat_id))
+    handlers = AssistantHandlers(settings=settings, db=db, scheduler=scheduler, gemini=gemini, tools=tools)
+
+    async def fake_dl(buf: bytearray):
+        buf.extend(b"mp3data")
+
+    tg_file = SimpleNamespace(download_as_bytearray=fake_dl)
+    audio_msg = SimpleNamespace(
+        reply_text=AsyncMock(),
+        voice=None,
+        audio=SimpleNamespace(duration=20, file_size=2000, mime_type="audio/mpeg", file_name="meeting.mp3", get_file=AsyncMock(return_value=tg_file)),
+        document=None,
+    )
+    await handlers.voice_handler(
+        SimpleNamespace(effective_chat=SimpleNamespace(id=settings.telegram_chat_id), message=audio_msg),
+        SimpleNamespace(args=[]),
+    )
+    assert fake_client.calls[0]["contents"][0].inline_data.mime_type == "audio/mp3"
+    assert any("Audio file transcript one" in c.args[0] for c in audio_msg.reply_text.call_args_list)
+
+    doc_msg = SimpleNamespace(
+        reply_text=AsyncMock(),
+        voice=None,
+        audio=None,
+        document=SimpleNamespace(file_size=2000, mime_type="application/octet-stream", file_name="recording.m4a", get_file=AsyncMock(return_value=tg_file)),
+    )
+    await handlers.voice_handler(
+        SimpleNamespace(effective_chat=SimpleNamespace(id=settings.telegram_chat_id), message=doc_msg),
+        SimpleNamespace(args=[]),
+    )
+    assert fake_client.calls[2]["contents"][0].inline_data.mime_type == "audio/mp4"
+
+    # 2. News drops stale (>7 days old) items and sorts newest first
+    now_utc = datetime.now(settings.tz)
+    fresh_pub = now_utc.strftime("%a, %d %b %Y %H:%M:%S %z")
+    stale_pub = (now_utc - timedelta(days=15)).strftime("%a, %d %b %Y %H:%M:%S %z")
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8" ?>
+    <rss version="2.0"><channel><title>Test</title>
+      <item><title>Old news item</title><link>https://example.com/old</link><pubDate>{stale_pub}</pubDate></item>
+      <item><title>Breaking news right now</title><link>https://example.com/fresh</link><pubDate>{fresh_pub}</pubDate></item>
+    </channel></rss>"""
+
+    feeds_file = tmp_path / "feeds.json"
+    feeds_file.write_text(json.dumps({"categories": {"tamilnadu": ["https://example.com/tn"]}}), encoding="utf-8")
+
+    async def fake_fetch(url: str) -> str:
+        return rss_xml
+
+    news = NewsService(feeds_path=feeds_file, db=db, http_fetcher=fake_fetch)
+    items = await news.fetch_category_items("tamilnadu", limit=5)
+    assert len(items) == 1
+    assert items[0].title == "Breaking news right now"
+    assert "IST" in items[0].published_str

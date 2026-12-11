@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
 
 import feedparser
 import httpx
@@ -23,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 CACHE_TTL_SECONDS = 900  # 15 minutes
 MAX_SUMMARY_CHARS = 500
+MAX_ITEM_AGE_SECONDS = 7 * 86400  # Ignore stale items older than 7 days
 
 
 @dataclass
@@ -33,6 +35,7 @@ class NewsItem:
     link: str
     published_ts: float
     watchlist_hits: list[str]
+    published_str: str = ""
 
 
 @dataclass
@@ -66,6 +69,16 @@ def _entry_timestamp(entry: Any) -> float:
         except Exception:
             pass
     return 0.0
+
+
+def _format_published_ist(ts: float) -> str:
+    if ts <= 0:
+        return ""
+    try:
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(ZoneInfo("Asia/Kolkata"))
+        return f"{dt.day} {dt.strftime('%b')}, {dt.strftime('%I:%M %p').lstrip('0')} IST"
+    except Exception:
+        return ""
 
 
 def load_feeds_config(feeds_path: Path, watchlist_override_env: str = "") -> FeedsConfig:
@@ -135,13 +148,13 @@ class NewsService:
         if not urls:
             return []
 
-        cache_key = f"rss_cat:{cat_norm}"
+        cache_key = f"rss_cat_v2:{cat_norm}"
         cached = self.db.get_news_cache(cache_key, max_age_seconds=CACHE_TTL_SECONDS)
         if cached is not None:
             items = [NewsItem(**item) for item in cached]
             return items[:limit]
 
-        headers = {"User-Agent": "AK-Agent-NewsBot/1.0"}
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; AK-Agent-NewsBot/1.0)"}
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
             xml_results = await asyncio.gather(
                 *(self._fetch_feed_xml(client, url) for url in urls),
@@ -151,6 +164,7 @@ class NewsService:
         deduped: list[NewsItem] = []
         seen_urls: set[str] = set()
         seen_titles: set[str] = set()
+        now_ts = datetime.now(timezone.utc).timestamp()
 
         for xml_text in xml_results:
             if not xml_text:
@@ -163,6 +177,10 @@ class NewsService:
                 summary = _clean_html(raw_summary)[:MAX_SUMMARY_CHARS]
 
                 if not title or not link:
+                    continue
+
+                pub_ts = _entry_timestamp(entry)
+                if pub_ts > 0 and (now_ts - pub_ts) > MAX_ITEM_AGE_SECONDS:
                     continue
 
                 norm_url = _normalize_url(link)
@@ -179,12 +197,13 @@ class NewsService:
                         title=title,
                         summary=summary,
                         link=link,
-                        published_ts=_entry_timestamp(entry),
+                        published_ts=pub_ts,
                         watchlist_hits=hits,
+                        published_str=_format_published_ist(pub_ts),
                     )
                 )
 
-        # Sort newest first (with slight priority or just newest, keeping 5 newest per category)
+        # Sort newest first, keeping 5 newest per category
         deduped.sort(key=lambda item: item.published_ts, reverse=True)
         top_items = deduped[: max(limit, 5)]
         self.db.set_news_cache(cache_key, [asdict(i) for i in top_items])
@@ -231,7 +250,8 @@ class NewsService:
             matched.sort(key=lambda item: (bool(item.watchlist_hits), item.published_ts), reverse=True)
             return matched[:per_category], f"keyword:{q}"
 
-        # Default /news: surface watchlist hits first within overall cap, keep balanced categories
+        # Default /news: sort strictly newest first across all categories
+        all_items.sort(key=lambda item: item.published_ts, reverse=True)
         return all_items, "all"
 
     async def get_formatted_news(
@@ -250,16 +270,15 @@ class NewsService:
                 return f"📰 No recent RSS headlines matched '{kw}'.", []
             if scope.startswith("category:"):
                 cat = scope.split(":", 1)[1]
-                return f"📰 No RSS items available right now for category '{cat}'.", []
-            return "📰 No RSS headlines available right now.", []
+                return f"📰 No recent RSS items available right now for category '{cat}'.", []
+            return "📰 No recent RSS headlines available right now.", []
 
-        # Prioritize watchlist matches if trimming to max_total_items
+        # Keep the newest items overall (with watchlist matches still highlighted by ⭐)
         if len(items) > max_total_items:
-            watchlist_first = [i for i in items if i.watchlist_hits]
-            others = [i for i in items if not i.watchlist_hits]
-            items = (watchlist_first + others)[:max_total_items]
+            items.sort(key=lambda item: item.published_ts, reverse=True)
+            items = items[:max_total_items]
 
-        summary_cache_key = f"news_summary:{mode}:{scope}:{per_category}:{max_total_items}"
+        summary_cache_key = f"news_summary_v2:{mode}:{scope}:{per_category}:{max_total_items}"
         cached_summary = self.db.get_news_cache(summary_cache_key, max_age_seconds=CACHE_TTL_SECONDS)
         if isinstance(cached_summary, dict) and cached_summary.get("text"):
             return str(cached_summary["text"]), []

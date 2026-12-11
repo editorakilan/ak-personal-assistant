@@ -258,14 +258,14 @@ class ToolRegistry:
                 name="get_news",
                 description=(
                     "Fetch latest news headlines and summaries from configured RSS feeds "
-                    "(india, tamilnadu, world, business, tech, cinema_media) or search by keyword."
+                    "(tamilnadu, india, sports, world, business, tech, cinema_media) or search by keyword."
                 ),
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={
                         "category": types.Schema(
                             type=types.Type.STRING,
-                            description="Optional category: india, tamilnadu, world, business, tech, cinema_media.",
+                            description="Optional category: tamilnadu, india, sports, world, business, tech, cinema_media.",
                         ),
                         "keyword": types.Schema(
                             type=types.Type.STRING,

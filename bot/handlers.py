@@ -38,6 +38,60 @@ from bot.tools import ToolContext, ToolRegistry
 
 logger = logging.getLogger(__name__)
 
+AUDIO_EXTENSIONS_MIME = {
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".mp3": "audio/mp3",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".wav": "audio/wav",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".webm": "audio/webm",
+}
+
+
+def _resolve_audio_attachment(message: Any) -> tuple[Any, str, int] | None:
+    """Extract (tg_file_holder, mime_type, duration_sec) from voice, audio, or audio document."""
+    voice = getattr(message, "voice", None)
+    if voice is not None:
+        return voice, (getattr(voice, "mime_type", None) or "audio/ogg"), int(getattr(voice, "duration", 0) or 0)
+
+    audio = getattr(message, "audio", None)
+    if audio is not None:
+        raw_mime = (getattr(audio, "mime_type", None) or "").lower()
+        fname = (getattr(audio, "file_name", None) or "").lower()
+        mime = _normalize_audio_mime(raw_mime, fname)
+        return audio, mime, int(getattr(audio, "duration", 0) or 0)
+
+    doc = getattr(message, "document", None)
+    if doc is not None:
+        raw_mime = (getattr(doc, "mime_type", None) or "").lower()
+        fname = (getattr(doc, "file_name", None) or "").lower()
+        if raw_mime.startswith("audio/") or any(fname.endswith(ext) for ext in AUDIO_EXTENSIONS_MIME):
+            mime = _normalize_audio_mime(raw_mime, fname)
+            return doc, mime, 0
+    return None
+
+
+def _normalize_audio_mime(raw_mime: str, filename: str) -> str:
+    for ext, mapped in AUDIO_EXTENSIONS_MIME.items():
+        if filename.endswith(ext):
+            return mapped
+    aliases = {
+        "audio/mpeg": "audio/mp3",
+        "audio/x-m4a": "audio/mp4",
+        "audio/x-wav": "audio/wav",
+        "audio/wave": "audio/wav",
+        "audio/opus": "audio/ogg",
+    }
+    if raw_mime in aliases:
+        return aliases[raw_mime]
+    if raw_mime.startswith("audio/"):
+        return raw_mime
+    return "audio/mp3"
+
 
 def build_message_confirm_keyboard(pending_msg_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -740,40 +794,49 @@ class AssistantHandlers:
         await self._run_text_pipeline(update, update.message.text.strip(), source=source)
 
     async def voice_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not self.is_authorized(update) or not update.message or not update.message.voice:
+        if not self.is_authorized(update) or not update.message:
             return
 
-        voice = update.message.voice
-        if voice.duration > self.settings.max_voice_seconds:
+        resolved = _resolve_audio_attachment(update.message)
+        if resolved is None:
+            return
+        media_obj, mime_type, duration = resolved
+
+        if duration > self.settings.max_voice_seconds:
             mins = self.settings.max_voice_seconds // 60
             await update.message.reply_text(
-                f"⏱️ That voice note is {voice.duration}s long, which exceeds the {mins}-minute "
-                f"({self.settings.max_voice_seconds}s) limit. Please send a shorter voice note."
+                f"⏱️ That audio is {duration}s long, which exceeds the {mins}-minute "
+                f"({self.settings.max_voice_seconds}s) limit. Please send a shorter clip."
             )
             return
 
-        if voice.file_size and voice.file_size > 19 * 1024 * 1024:
-            await update.message.reply_text("📦 Voice note file is too large (>19 MB). Please send a shorter one.")
+        file_size = getattr(media_obj, "file_size", None)
+        if file_size and file_size > 19 * 1024 * 1024:
+            await update.message.reply_text("📦 Audio file is too large (>19 MB). Please send a smaller file.")
             return
 
-        tg_file = await voice.get_file()
+        tg_file = await media_obj.get_file()
         buf = bytearray()
         await tg_file.download_as_bytearray(buf)
         audio_bytes = bytes(buf)
 
         mode = self.db.get_voice_mode(self.settings.default_mode)
         try:
-            transcript, warn = await self.gemini.transcribe_voice(audio_bytes, mode=mode)
+            transcript, warn = await self.gemini.transcribe_voice(
+                audio_bytes,
+                mode=mode,
+                mime_type=mime_type,
+            )
         except GeminiRateLimitError as exc:
             await update.message.reply_text(str(exc))
             return
         except Exception:
-            logger.exception("Voice transcription failed")
-            await update.message.reply_text("⚠️ Could not transcribe that voice note. Please try again.")
+            logger.exception("Voice/audio transcription failed")
+            await update.message.reply_text("⚠️ Could not transcribe that audio. Please try again.")
             return
 
         if not transcript:
-            await update.message.reply_text("🤷 I couldn't hear any speech in that voice note.")
+            await update.message.reply_text("🤷 I couldn't hear any speech in that audio.")
             if warn:
                 await update.message.reply_text(warn)
             return
@@ -1045,5 +1108,5 @@ def register_handlers(app: Application, h: AssistantHandlers) -> None:
     app.add_handler(CallbackQueryHandler(h.reminder_confirm_callback_handler, pattern=r"^remconf:"))
     app.add_handler(CallbackQueryHandler(h.message_send_callback_handler, pattern=r"^msgsend:"))
     app.add_handler(CallbackQueryHandler(h.note_callback_handler, pattern=r"^note:"))
-    app.add_handler(MessageHandler(filters.VOICE, h.voice_handler))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO | filters.Document.ALL, h.voice_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, h.text_handler))

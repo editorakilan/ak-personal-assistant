@@ -9,14 +9,24 @@
     "Zoho"
   ],
   "categories": {
+    "tamilnadu": [
+      "https://www.polimernews.com/rss",
+      "https://www.puthiyathalaimurai.com/feed",
+      "https://news.google.com/rss/search?q=Sun+News+Tamil+when:2d&hl=ta&gl=IN&ceid=IN:ta",
+      "https://www.thehindu.com/news/states/tamil-nadu/feeder/default.rss",
+      "https://timesofindia.indiatimes.com/rssfeeds/-2128833038.cms"
+    ],
     "india": [
+      "https://news.google.com/rss/search?q=News24+India+when:2d&hl=en-IN&gl=IN&ceid=IN:en",
       "https://www.thehindu.com/news/national/feeder/default.rss",
       "https://indianexpress.com/section/india/feed/",
       "https://feeds.bbci.co.uk/news/world/asia/india/rss.xml"
     ],
-    "tamilnadu": [
-      "https://www.thehindu.com/news/states/tamil-nadu/feeder/default.rss",
-      "https://timesofindia.indiatimes.com/rssfeeds/-2128833038.cms"
+    "sports": [
+      "https://www.thehindu.com/sport/feeder/default.rss",
+      "https://timesofindia.indiatimes.com/rssfeeds/4719148.cms",
+      "https://www.espncricinfo.com/rss/content/story/feeds/0.xml",
+      "https://news.google.com/rss/search?q=Star+Sports+when:2d&hl=en-IN&gl=IN&ceid=IN:en"
     ],
     "world": [
       "https://feeds.bbci.co.uk/news/world/rss.xml",

@@ -98,15 +98,20 @@ class GeminiService:
             return ""
         return "\nCustom vocabulary (prefer exact spelling for these names/terms):\n- " + "\n- ".join(terms)
 
-    async def transcribe_voice(self, audio_bytes: bytes, mode: str) -> tuple[str, str | None]:
-        """Transcribe OGG voice bytes using Gemini in the specified mode."""
+    async def transcribe_voice(
+        self,
+        audio_bytes: bytes,
+        mode: str,
+        mime_type: str = "audio/ogg",
+    ) -> tuple[str, str | None]:
+        """Transcribe voice/audio bytes using Gemini in the specified mode."""
         mode_norm = mode if mode in MODE_INSTRUCTIONS else "tamil"
         prompt = (
             f"{MODE_INSTRUCTIONS[mode_norm]}"
             f"{self._vocab_block()}\n\n"
             "Return ONLY the transcribed text with no extra commentary or markdown."
         )
-        audio_part = types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg")
+        audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=mime_type or "audio/ogg")
 
         try:
             response = await self.client.aio.models.generate_content(
@@ -218,6 +223,7 @@ class GeminiService:
         lines_out = [f"📰 News ({header_scope} | mode: {mode_norm}):"]
         for idx, it in enumerate(items, start=1):
             wl = f" ⭐ [{', '.join(it.watchlist_hits)}]" if it.watchlist_hits else ""
+            ts_lbl = f" ({it.published_str})" if getattr(it, "published_str", "") else ""
             item_summary = summary_map.get(idx)
             if not item_summary:
                 if len(it.summary.strip()) < 25:
@@ -225,7 +231,7 @@ class GeminiService:
                 else:
                     item_summary = it.summary[:220]
             lines_out.append(
-                f"\n{idx}. [{it.category.upper()}]{wl} {it.title}\n"
+                f"\n{idx}. [{it.category.upper()}]{wl} {it.title}{ts_lbl}\n"
                 f"{item_summary}\n"
                 f"🔗 {it.link}"
             )
