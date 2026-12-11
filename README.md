@@ -167,9 +167,9 @@ If you don't want to add any credit/debit card, you can host the bot 24/7 for **
      - *(Optional)* `CONTACTS_JSON` = JSON string of your contacts array
      - *(Optional)* `GOOGLE_TOKEN_JSON` = contents of `token.json`
      *(Render sets `PORT` automatically, which starts the built-in `/health` HTTP server.)*
-3. **Optional Keep-Alive — [cron-job.org](https://cron-job.org/)** (no card):
-   - Render's Free plan sleeps after **15 minutes** without HTTP traffic (while asleep, scheduled reminders won't fire until Render wakes up).
-   - To keep it awake 24/7, create a free cron job hitting `https://<your-render-app>.onrender.com/health` every **5 minutes** (this also keeps Supabase active).
+3. **Required for 24/7 Keep-Alive — [cron-job.org](https://cron-job.org/) (or [UptimeRobot](https://uptimerobot.com/))** (no card):
+   - Render's Free plan sleeps after **15 minutes** without HTTP traffic (while asleep, long polling stops and scheduled reminders won't fire until Render wakes up).
+   - Create a free cron job / HTTP monitor hitting `https://<your-render-app>.onrender.com/health` every **5 minutes** (this keeps Render awake 24/7 and keeps Supabase active).
 
 > **Important:** Stop the bot on your laptop before starting Render, since only one instance can poll Telegram with the same bot token at a time.
 
