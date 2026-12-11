@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 import ssl
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
@@ -22,6 +23,7 @@ from sqlalchemy import (
     Text,
     create_engine,
     delete,
+    inspect,
     select,
     text,
     update,
@@ -39,6 +41,8 @@ class Reminder:
     status: str
     job_id: str | None
     created_at: str
+    nudge_count: int = 0
+    completed_at: str | None = None
 
 
 @dataclass
@@ -50,6 +54,44 @@ class JobApplication:
     followup_at: str
     reminder_id: int | None
     created_at: str
+
+
+@dataclass
+class PendingMessage:
+    id: int
+    contact_name: str
+    channel: str
+    telegram_id: int | None
+    phone: str | None
+    text: str
+    whatsapp_link: str | None
+    status: str
+    created_at: str
+
+
+@dataclass
+class Note:
+    id: int
+    text: str
+    source: str
+    created_at: str
+
+
+@dataclass
+class NoteDraft:
+    id: int
+    text: str
+    saved_note_id: int | None
+    created_at: str
+
+
+@dataclass
+class Todo:
+    id: int
+    text: str
+    status: str
+    created_at: str
+    completed_at: str | None = None
 
 
 def build_sqlalchemy_engine_args(database_url: str | None, fallback_sqlite_path: Path) -> tuple[str, dict[str, Any]]:
@@ -144,6 +186,8 @@ class Database:
             Column("status", String(32), nullable=False, default="pending"),
             Column("job_id", String(128), nullable=True),
             Column("created_at", String(64), nullable=False),
+            Column("nudge_count", Integer, nullable=False, default=0),
+            Column("completed_at", String(64), nullable=True),
             CheckConstraint("category IN ('job', 'work', 'personal')", name="ck_reminders_category"),
         )
         self.jobs_tbl = Table(
@@ -175,7 +219,63 @@ class Database:
             Column("voice_count", Integer, nullable=False, default=0),
             Column("warned_80", Integer, nullable=False, default=0),
         )
+        self.pending_messages_tbl = Table(
+            "pending_messages",
+            self.metadata,
+            Column("id", Integer, primary_key=True, autoincrement=True),
+            Column("contact_name", Text, nullable=False),
+            Column("channel", String(32), nullable=False),
+            Column("telegram_id", BigInteger, nullable=True),
+            Column("phone", String(64), nullable=True),
+            Column("text", Text, nullable=False),
+            Column("whatsapp_link", Text, nullable=True),
+            Column("status", String(32), nullable=False, default="pending"),
+            Column("created_at", String(64), nullable=False),
+        )
+        self.notes_tbl = Table(
+            "notes",
+            self.metadata,
+            Column("id", Integer, primary_key=True, autoincrement=True),
+            Column("text", Text, nullable=False),
+            Column("source", String(32), nullable=False, default="text"),
+            Column("created_at", String(64), nullable=False),
+        )
+        self.note_drafts_tbl = Table(
+            "note_drafts",
+            self.metadata,
+            Column("id", Integer, primary_key=True, autoincrement=True),
+            Column("text", Text, nullable=False),
+            Column("saved_note_id", Integer, nullable=True),
+            Column("created_at", String(64), nullable=False),
+        )
+        self.todos_tbl = Table(
+            "todos",
+            self.metadata,
+            Column("id", Integer, primary_key=True, autoincrement=True),
+            Column("text", Text, nullable=False),
+            Column("status", String(32), nullable=False, default="pending"),
+            Column("created_at", String(64), nullable=False),
+            Column("completed_at", String(64), nullable=True),
+        )
+        self.news_cache_tbl = Table(
+            "news_cache",
+            self.metadata,
+            Column("cache_key", String(256), primary_key=True),
+            Column("fetched_at", String(64), nullable=False),
+            Column("payload_json", Text, nullable=False),
+        )
         self.metadata.create_all(self.engine)
+        self._run_migrations()
+
+    def _run_migrations(self) -> None:
+        """Add new columns safely to existing databases."""
+        insp = inspect(self.engine)
+        existing_cols = {c["name"] for c in insp.get_columns("reminders")}
+        with self.engine.begin() as conn:
+            if "nudge_count" not in existing_cols:
+                conn.execute(text("ALTER TABLE reminders ADD COLUMN nudge_count INTEGER NOT NULL DEFAULT 0"))
+            if "completed_at" not in existing_cols:
+                conn.execute(text("ALTER TABLE reminders ADD COLUMN completed_at VARCHAR(64)"))
 
     def _now_iso(self) -> str:
         return datetime.now(self.tz).isoformat()
@@ -188,7 +288,7 @@ class Database:
         with self.engine.connect() as conn:
             conn.execute(text("SELECT 1"))
 
-    # --- Settings / Voice Mode ---
+    # --- Settings ---
     def get_setting(self, key: str, default: str) -> str:
         with self.engine.connect() as conn:
             row = conn.execute(
@@ -216,6 +316,54 @@ class Database:
     def set_voice_mode(self, mode: str) -> None:
         self.set_setting("voice_mode", mode)
 
+    def get_autoconfirm(self) -> bool:
+        return self.get_setting("autoconfirm", "off").lower() == "on"
+
+    def set_autoconfirm(self, enabled: bool) -> None:
+        self.set_setting("autoconfirm", "on" if enabled else "off")
+
+    def get_news_mode(self, default: str = "tamil") -> str:
+        return self.get_setting("news_mode", default)
+
+    def set_news_mode(self, mode: str) -> None:
+        self.set_setting("news_mode", mode)
+
+    def get_brief_enabled(self) -> bool:
+        return self.get_setting("morning_brief_enabled", "on").lower() == "on"
+
+    def set_brief_enabled(self, enabled: bool) -> None:
+        self.set_setting("morning_brief_enabled", "on" if enabled else "off")
+
+    def get_brief_time(self) -> str:
+        return self.get_setting("morning_brief_time", "08:00")
+
+    def set_brief_time(self, hhmm: str) -> None:
+        self.set_setting("morning_brief_time", hhmm)
+
+    def get_newsbrief_enabled(self) -> bool:
+        return self.get_setting("news_brief_enabled", "off").lower() == "on"
+
+    def set_newsbrief_enabled(self, enabled: bool) -> None:
+        self.set_setting("news_brief_enabled", "on" if enabled else "off")
+
+    def get_newsbrief_time(self) -> str:
+        return self.get_setting("news_brief_time", "08:00")
+
+    def set_newsbrief_time(self, hhmm: str) -> None:
+        self.set_setting("news_brief_time", hhmm)
+
+    def get_pending_time_edit(self) -> int | None:
+        raw = self.get_setting("pending_reminder_time_edit", "").strip()
+        if not raw:
+            return None
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+
+    def set_pending_time_edit(self, reminder_id: int | None) -> None:
+        self.set_setting("pending_reminder_time_edit", str(reminder_id) if reminder_id is not None else "")
+
     # --- Reminders ---
     def create_reminder(
         self,
@@ -224,6 +372,7 @@ class Database:
         trigger_at: str,
         recurrence: str = "none",
         job_id: str | None = None,
+        status: str = "pending",
     ) -> Reminder:
         created_at = self._now_iso()
         with self.engine.begin() as conn:
@@ -233,9 +382,11 @@ class Database:
                     category=category,
                     trigger_at=trigger_at,
                     recurrence=recurrence,
-                    status="pending",
+                    status=status,
                     job_id=job_id,
                     created_at=created_at,
+                    nudge_count=0,
+                    completed_at=None,
                 )
             )
             reminder_id = int(res.inserted_primary_key[0])
@@ -244,16 +395,29 @@ class Database:
             ).fetchone()
         return self._row_to_reminder(row)
 
-    def update_reminder_job(self, reminder_id: int, job_id: str, trigger_at: str | None = None) -> None:
-        values: dict[str, Any] = {"job_id": job_id}
+    def update_reminder_job(
+        self,
+        reminder_id: int,
+        job_id: str | None,
+        trigger_at: str | None = None,
+        status: str = "pending",
+    ) -> None:
+        values: dict[str, Any] = {"job_id": job_id, "status": status}
         if trigger_at is not None:
             values["trigger_at"] = trigger_at
-            values["status"] = "pending"
         with self.engine.begin() as conn:
             conn.execute(
                 update(self.reminders_tbl)
                 .where(self.reminders_tbl.c.id == reminder_id)
                 .values(**values)
+            )
+
+    def set_reminder_nudge_count(self, reminder_id: int, nudge_count: int) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(
+                update(self.reminders_tbl)
+                .where(self.reminders_tbl.c.id == reminder_id)
+                .values(nudge_count=nudge_count)
             )
 
     def get_reminder(self, reminder_id: int) -> Reminder | None:
@@ -263,10 +427,21 @@ class Database:
             ).fetchone()
         return self._row_to_reminder(row) if row else None
 
-    def list_reminders(self, category: str | None = None, include_done: bool = False) -> list[Reminder]:
+    def list_reminders(
+        self,
+        category: str | None = None,
+        include_done: bool = False,
+        include_unconfirmed: bool = False,
+    ) -> list[Reminder]:
         stmt = select(self.reminders_tbl)
         if not include_done:
-            stmt = stmt.where(self.reminders_tbl.c.status == "pending")
+            if include_unconfirmed:
+                stmt = stmt.where(self.reminders_tbl.c.status.in_(["pending", "awaiting_confirm"]))
+            else:
+                stmt = stmt.where(self.reminders_tbl.c.status == "pending")
+        elif not include_unconfirmed:
+            stmt = stmt.where(self.reminders_tbl.c.status != "awaiting_confirm")
+
         if category:
             stmt = stmt.where(self.reminders_tbl.c.category == category)
         stmt = stmt.order_by(self.reminders_tbl.c.trigger_at.asc(), self.reminders_tbl.c.id.asc())
@@ -274,12 +449,33 @@ class Database:
             rows = conn.execute(stmt).fetchall()
         return [self._row_to_reminder(r) for r in rows]
 
+    def list_completed_reminders_since(self, since_dt: datetime) -> list[Reminder]:
+        stmt = (
+            select(self.reminders_tbl)
+            .where(self.reminders_tbl.c.status == "done")
+            .order_by(self.reminders_tbl.c.completed_at.desc(), self.reminders_tbl.c.id.desc())
+        )
+        with self.engine.connect() as conn:
+            rows = conn.execute(stmt).fetchall()
+        out: list[Reminder] = []
+        for r in rows:
+            rem = self._row_to_reminder(r)
+            ts = rem.completed_at or rem.created_at
+            try:
+                dt = datetime.fromisoformat(ts).astimezone(self.tz)
+            except ValueError:
+                continue
+            if dt >= since_dt:
+                out.append(rem)
+        return out
+
     def mark_reminder_done(self, reminder_id: int) -> bool:
+        now_iso = self._now_iso()
         with self.engine.begin() as conn:
             res = conn.execute(
                 update(self.reminders_tbl)
                 .where(self.reminders_tbl.c.id == reminder_id)
-                .values(status="done")
+                .values(status="done", nudge_count=0, completed_at=now_iso)
             )
             return res.rowcount > 0
 
@@ -302,6 +498,8 @@ class Database:
             status=str(row.status),
             job_id=row.job_id,
             created_at=str(row.created_at),
+            nudge_count=int(getattr(row, "nudge_count", 0) or 0),
+            completed_at=getattr(row, "completed_at", None),
         )
 
     # --- Job Tracker ---
@@ -335,6 +533,21 @@ class Database:
             rows = conn.execute(stmt).fetchall()
         return [self._row_to_job(r) for r in rows]
 
+    def list_pending_jobs(self) -> list[JobApplication]:
+        closed_statuses = {"rejected", "withdrawn", "closed", "done", "accepted", "declined"}
+        return [j for j in self.list_jobs() if j.status.strip().lower() not in closed_statuses]
+
+    def list_jobs_due_between(self, start_dt: datetime, end_dt: datetime) -> list[JobApplication]:
+        out: list[JobApplication] = []
+        for job in self.list_pending_jobs():
+            try:
+                dt = datetime.fromisoformat(job.followup_at).astimezone(self.tz)
+            except ValueError:
+                continue
+            if start_dt <= dt <= end_dt:
+                out.append(job)
+        return out
+
     def update_job_status(self, job_id: int, status: str) -> bool:
         with self.engine.begin() as conn:
             res = conn.execute(
@@ -353,6 +566,256 @@ class Database:
             reminder_id=int(row.reminder_id) if row.reminder_id is not None else None,
             created_at=str(row.created_at),
         )
+
+    # --- Pending Outbound Contact Messages ---
+    def create_pending_message(
+        self,
+        contact_name: str,
+        channel: str,
+        text: str,
+        telegram_id: int | None = None,
+        phone: str | None = None,
+        whatsapp_link: str | None = None,
+    ) -> PendingMessage:
+        created_at = self._now_iso()
+        with self.engine.begin() as conn:
+            res = conn.execute(
+                self.pending_messages_tbl.insert().values(
+                    contact_name=contact_name,
+                    channel=channel,
+                    telegram_id=telegram_id,
+                    phone=phone,
+                    text=text,
+                    whatsapp_link=whatsapp_link,
+                    status="pending",
+                    created_at=created_at,
+                )
+            )
+            msg_id = int(res.inserted_primary_key[0])
+            row = conn.execute(
+                select(self.pending_messages_tbl).where(self.pending_messages_tbl.c.id == msg_id)
+            ).fetchone()
+        return self._row_to_pending_message(row)
+
+    def get_pending_message(self, msg_id: int) -> PendingMessage | None:
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                select(self.pending_messages_tbl).where(self.pending_messages_tbl.c.id == msg_id)
+            ).fetchone()
+        return self._row_to_pending_message(row) if row else None
+
+    def update_pending_message_status(self, msg_id: int, status: str, channel: str | None = None) -> None:
+        values: dict[str, Any] = {"status": status}
+        if channel is not None:
+            values["channel"] = channel
+        with self.engine.begin() as conn:
+            conn.execute(
+                update(self.pending_messages_tbl)
+                .where(self.pending_messages_tbl.c.id == msg_id)
+                .values(**values)
+            )
+
+    @staticmethod
+    def _row_to_pending_message(row: Any) -> PendingMessage:
+        return PendingMessage(
+            id=int(row.id),
+            contact_name=str(row.contact_name),
+            channel=str(row.channel),
+            telegram_id=int(row.telegram_id) if row.telegram_id is not None else None,
+            phone=row.phone,
+            text=str(row.text),
+            whatsapp_link=row.whatsapp_link,
+            status=str(row.status),
+            created_at=str(row.created_at),
+        )
+
+    # --- Notes & Voice Note Drafts ---
+    def create_note(self, text: str, source: str = "text") -> Note:
+        created_at = self._now_iso()
+        with self.engine.begin() as conn:
+            res = conn.execute(
+                self.notes_tbl.insert().values(text=text.strip(), source=source, created_at=created_at)
+            )
+            note_id = int(res.inserted_primary_key[0])
+            row = conn.execute(select(self.notes_tbl).where(self.notes_tbl.c.id == note_id)).fetchone()
+        return self._row_to_note(row)
+
+    def list_notes(self, limit: int = 10) -> list[Note]:
+        stmt = select(self.notes_tbl).order_by(self.notes_tbl.c.id.desc()).limit(limit)
+        with self.engine.connect() as conn:
+            rows = conn.execute(stmt).fetchall()
+        return [self._row_to_note(r) for r in rows]
+
+    def list_all_notes(self) -> list[Note]:
+        stmt = select(self.notes_tbl).order_by(self.notes_tbl.c.id.asc())
+        with self.engine.connect() as conn:
+            rows = conn.execute(stmt).fetchall()
+        return [self._row_to_note(r) for r in rows]
+
+    def search_notes(self, keyword: str, limit: int = 15) -> list[Note]:
+        q = keyword.strip().casefold()
+        if not q:
+            return []
+        stmt = select(self.notes_tbl).order_by(self.notes_tbl.c.id.desc())
+        with self.engine.connect() as conn:
+            rows = conn.execute(stmt).fetchall()
+        matches = [self._row_to_note(r) for r in rows if q in str(r.text).casefold()]
+        return matches[:limit]
+
+    def create_note_draft(self, text: str) -> NoteDraft:
+        created_at = self._now_iso()
+        with self.engine.begin() as conn:
+            res = conn.execute(
+                self.note_drafts_tbl.insert().values(text=text.strip(), saved_note_id=None, created_at=created_at)
+            )
+            draft_id = int(res.inserted_primary_key[0])
+            row = conn.execute(
+                select(self.note_drafts_tbl).where(self.note_drafts_tbl.c.id == draft_id)
+            ).fetchone()
+        return NoteDraft(
+            id=int(row.id),
+            text=str(row.text),
+            saved_note_id=int(row.saved_note_id) if row.saved_note_id is not None else None,
+            created_at=str(row.created_at),
+        )
+
+    def get_note_draft(self, draft_id: int) -> NoteDraft | None:
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                select(self.note_drafts_tbl).where(self.note_drafts_tbl.c.id == draft_id)
+            ).fetchone()
+        if not row:
+            return None
+        return NoteDraft(
+            id=int(row.id),
+            text=str(row.text),
+            saved_note_id=int(row.saved_note_id) if row.saved_note_id is not None else None,
+            created_at=str(row.created_at),
+        )
+
+    def mark_note_draft_saved(self, draft_id: int, note_id: int) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(
+                update(self.note_drafts_tbl)
+                .where(self.note_drafts_tbl.c.id == draft_id)
+                .values(saved_note_id=note_id)
+            )
+
+    @staticmethod
+    def _row_to_note(row: Any) -> Note:
+        return Note(
+            id=int(row.id),
+            text=str(row.text),
+            source=str(row.source),
+            created_at=str(row.created_at),
+        )
+
+    # --- Untimed Tasks (Todos) ---
+    def create_todo(self, text: str) -> Todo:
+        created_at = self._now_iso()
+        with self.engine.begin() as conn:
+            res = conn.execute(
+                self.todos_tbl.insert().values(
+                    text=text.strip(),
+                    status="pending",
+                    created_at=created_at,
+                    completed_at=None,
+                )
+            )
+            todo_id = int(res.inserted_primary_key[0])
+            row = conn.execute(select(self.todos_tbl).where(self.todos_tbl.c.id == todo_id)).fetchone()
+        return self._row_to_todo(row)
+
+    def list_todos(self, include_done: bool = False) -> list[Todo]:
+        stmt = select(self.todos_tbl)
+        if not include_done:
+            stmt = stmt.where(self.todos_tbl.c.status == "pending")
+        stmt = stmt.order_by(self.todos_tbl.c.id.asc())
+        with self.engine.connect() as conn:
+            rows = conn.execute(stmt).fetchall()
+        return [self._row_to_todo(r) for r in rows]
+
+    def mark_todo_done(self, todo_id: int) -> Todo | None:
+        now_iso = self._now_iso()
+        with self.engine.begin() as conn:
+            res = conn.execute(
+                update(self.todos_tbl)
+                .where(self.todos_tbl.c.id == todo_id)
+                .values(status="done", completed_at=now_iso)
+            )
+            if res.rowcount == 0:
+                return None
+            row = conn.execute(select(self.todos_tbl).where(self.todos_tbl.c.id == todo_id)).fetchone()
+        return self._row_to_todo(row)
+
+    def list_completed_todos_since(self, since_dt: datetime) -> list[Todo]:
+        stmt = (
+            select(self.todos_tbl)
+            .where(self.todos_tbl.c.status == "done")
+            .order_by(self.todos_tbl.c.completed_at.desc(), self.todos_tbl.c.id.desc())
+        )
+        with self.engine.connect() as conn:
+            rows = conn.execute(stmt).fetchall()
+        out: list[Todo] = []
+        for r in rows:
+            td = self._row_to_todo(r)
+            ts = td.completed_at or td.created_at
+            try:
+                dt = datetime.fromisoformat(ts).astimezone(self.tz)
+            except ValueError:
+                continue
+            if dt >= since_dt:
+                out.append(td)
+        return out
+
+    @staticmethod
+    def _row_to_todo(row: Any) -> Todo:
+        return Todo(
+            id=int(row.id),
+            text=str(row.text),
+            status=str(row.status),
+            created_at=str(row.created_at),
+            completed_at=row.completed_at,
+        )
+
+    # --- 15-Minute News Cache ---
+    def get_news_cache(self, cache_key: str, max_age_seconds: int = 900) -> Any | None:
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                select(self.news_cache_tbl).where(self.news_cache_tbl.c.cache_key == cache_key)
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            fetched_dt = datetime.fromisoformat(str(row.fetched_at)).astimezone(self.tz)
+        except ValueError:
+            return None
+        age = (datetime.now(self.tz) - fetched_dt).total_seconds()
+        if age > max_age_seconds:
+            return None
+        return json.loads(str(row.payload_json))
+
+    def set_news_cache(self, cache_key: str, payload: Any) -> None:
+        fetched_at = self._now_iso()
+        encoded = json.dumps(payload, ensure_ascii=False)
+        with self.engine.begin() as conn:
+            existing = conn.execute(
+                select(self.news_cache_tbl.c.cache_key).where(self.news_cache_tbl.c.cache_key == cache_key)
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    update(self.news_cache_tbl)
+                    .where(self.news_cache_tbl.c.cache_key == cache_key)
+                    .values(fetched_at=fetched_at, payload_json=encoded)
+                )
+            else:
+                conn.execute(
+                    self.news_cache_tbl.insert().values(
+                        cache_key=cache_key,
+                        fetched_at=fetched_at,
+                        payload_json=encoded,
+                    )
+                )
 
     # --- Short Per-Chat Memory (Last 10 messages) ---
     def append_chat_message(self, chat_id: int, role: str, content: str, max_messages: int = 10) -> None:

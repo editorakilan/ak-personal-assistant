@@ -5,6 +5,12 @@ from __future__ import annotations
 import logging
 from telegram.ext import Application
 
+from bot.briefs import (
+    build_morning_brief,
+    build_news_brief,
+    build_weekly_review,
+    split_telegram_text,
+)
 from bot.calendar_service import CalendarService
 from bot.config import Settings, configure_logging, load_settings
 from bot.contacts import ContactsBook
@@ -12,6 +18,7 @@ from bot.db import Database
 from bot.gemini_service import GeminiService
 from bot.handlers import AssistantHandlers, BOT_COMMANDS, register_handlers
 from bot.health import HealthServer
+from bot.news_service import NewsService
 from bot.scheduler import ReminderScheduler
 from bot.tools import ToolContext, ToolRegistry
 
@@ -19,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 
 def build_application(settings: Settings) -> tuple[Application, ReminderScheduler]:
-    """Wire database, scheduler, Gemini service, contacts, calendar, tools, and Telegram handlers."""
+    """Wire database, scheduler, Gemini, news, contacts, calendar, tools, and handlers."""
     db = Database(settings.database_path, tz=settings.tz, database_url=settings.database_url)
     scheduler = ReminderScheduler(
         settings.scheduler_db_path,
@@ -37,6 +44,11 @@ def build_application(settings: Settings) -> tuple[Application, ReminderSchedule
         credentials_json_env=settings.google_credentials_json_env,
         token_json_env=settings.google_token_json_env,
     )
+    news = NewsService(
+        feeds_path=settings.feeds_file,
+        db=db,
+        watchlist_override_env=settings.company_watchlist_env,
+    )
 
     tool_ctx = ToolContext(
         db=db,
@@ -45,17 +57,65 @@ def build_application(settings: Settings) -> tuple[Application, ReminderSchedule
         chat_id=settings.telegram_chat_id,
         contacts=contacts,
         calendar=calendar,
+        news=news,
+        gemini=gemini,
+        use_search_grounding=settings.use_search_grounding,
     )
     tools = ToolRegistry(tool_ctx)
     health_server = HealthServer(port=settings.port, ping_fn=db.ping) if settings.port else None
 
+    async def send_scheduled_text(bot: object, text: str) -> None:
+        for chunk in split_telegram_text(text):
+            await bot.send_message(
+                chat_id=settings.telegram_chat_id,
+                text=chunk,
+                disable_web_page_preview=True,
+            )
+
+    async def morning_brief_job_cb() -> None:
+        text, warnings = await build_morning_brief(
+            db=db,
+            tz=settings.tz,
+            calendar=calendar,
+            news=news,
+            gemini=gemini,
+        )
+        await send_scheduled_text(tool_ctx.bot, text)
+        for w in warnings:
+            await send_scheduled_text(tool_ctx.bot, w)
+
+    async def news_brief_job_cb() -> None:
+        text, warnings = await build_news_brief(db=db, news=news, gemini=gemini)
+        await send_scheduled_text(tool_ctx.bot, text)
+        for w in warnings:
+            await send_scheduled_text(tool_ctx.bot, w)
+
+    async def weekly_review_job_cb() -> None:
+        text = build_weekly_review(db=db, tz=settings.tz)
+        await send_scheduled_text(tool_ctx.bot, text)
+
     async def post_init(application: Application) -> None:
         tool_ctx.bot = application.bot
-        scheduler.start(bot=application.bot, chat_id=settings.telegram_chat_id)
+        recovered = scheduler.start(
+            bot=application.bot,
+            chat_id=settings.telegram_chat_id,
+            morning_brief_cb=morning_brief_job_cb,
+            news_brief_cb=news_brief_job_cb,
+            weekly_review_cb=weekly_review_job_cb,
+        )
+        scheduler.sync_recurring_briefs(
+            brief_enabled=db.get_brief_enabled(),
+            brief_hhmm=db.get_brief_time(),
+            newsbrief_enabled=db.get_newsbrief_enabled(),
+            newsbrief_hhmm=db.get_newsbrief_time(),
+        )
         await application.bot.set_my_commands(BOT_COMMANDS)
         if health_server is not None:
             await health_server.start()
-        logger.info("Bot initialized, menu commands synced, and scheduler started.")
+        logger.info(
+            "Bot initialized, menu commands synced, scheduler started (recovered_missed=%d).",
+            recovered,
+        )
 
     async def post_shutdown(application: Application) -> None:
         if health_server is not None:
@@ -77,6 +137,9 @@ def build_application(settings: Settings) -> tuple[Application, ReminderSchedule
         scheduler=scheduler,
         gemini=gemini,
         tools=tools,
+        news=news,
+        calendar=calendar,
+        tool_ctx=tool_ctx,
     )
     register_handlers(app, handlers)
     return app, scheduler

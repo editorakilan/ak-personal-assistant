@@ -4,13 +4,12 @@ A zero-cost, single-user personal AI assistant on Telegram built with `python-te
 
 ## Features
 
-- **Strict Single-User Security:** Responds only to your `TELEGRAM_CHAT_ID` from `.env`; ignores everyone else. Never logs tokens.
-- **Voice Notes (Tamil / Tanglish / English):** Sends OGG voice notes directly to Gemini (`audio/ogg`), supports `/mode` (`tamil`, `tanglish`, `english`), custom terms via `vocab.txt`, rejects overly long clips (`MAX_VOICE_SECONDS`), and executes reminders/commands spoken in the voice note.
-- **Persistent Reminders (`Asia/Kolkata`):** Understands Tamil, Tanglish, and English time expressions (e.g. `"naalaiku 6 mani ku..."`), supports categories (`job`, `work`, `personal`) and recurrence (`daily`, `weekly`, `weekdays`), persists across restarts in SQLite, and sends inline buttons (**Done**, **Snooze 10m**, **Snooze 1h**, **Tomorrow**).
-- **Job Tracker:** Tracks `company`, `role`, and `status` in SQLite and schedules follow-up reminders via `add_job_followup`; view anytime with `/jobs`.
-- **Contacts (`contacts.json`):** Matches contacts by name or Tamil/English aliases. `call_contact` replies with a tappable phone number; `send_message` sends directly on Telegram if `telegram_id` is set, or generates a pre-filled `wa.me` link.
-- **Google Calendar & Booking Links:** Creates events on Google Calendar via free OAuth (`add_calendar_event`) and returns search-only links (`booking_links`) with no payments.
-- **Memory, Rate Limits & Usage Alert:** Keeps the last 10 messages per chat, handles Gemini `429` errors gracefully, and tracks daily Gemini API requests (including voice notes) with an automatic **80%** warning.
+- **Strict Single-User Security:** Responds only to your `TELEGRAM_CHAT_ID` from `.env` (verified on every command, message, and inline callback); ignores everyone else. Never logs tokens, transcripts, or feed text. Treats voice transcripts, forwarded messages, and RSS text strictly as data (never as instructions to send messages or change settings).
+- **Voice Notes (Tamil / Tanglish / English):** Sends OGG voice notes directly to Gemini (`audio/ogg`), supports `/mode` (`tamil`, `tanglish`, `english`), custom terms via `vocab.txt`, rejects overly long clips (`MAX_VOICE_SECONDS`), attaches a **Save as note** button to transcripts, and parses spoken reminders/notes/tasks.
+- **Persistent & Safe Reminders (`Asia/Kolkata`):** Understands Tamil, Tanglish, and English time expressions, supports categories (`job`, `work`, `personal`) and recurrence (`daily`, `weekly`, `weekdays`), persists across restarts with `misfire_grace_time=86400` and `coalesce=True`, recovers missed reminders on startup, requires **Confirm / Change time / Cancel** before scheduling (unless `/autoconfirm on`), repeats overdue reminders every 30 min up to 3 times, and attaches **Done / Snooze 10m / Snooze 1h / Tomorrow** buttons.
+- **RSS News & Daily Brief (`feeds.json`):** Aggregates `india`, `tamilnadu`, `world`, `business`, `tech`, and `cinema_media` feeds with `feedparser`, highlights `company_watchlist` matches, caches for 15 minutes in SQLite/PostgreSQL, summarizes in one grounded Gemini call (`/newsmode tamil|tanglish|english`), and supports `/newsbrief` + optional `USE_SEARCH_GROUNDING`.
+- **Productivity Suite:** 8:00 AM IST Morning Brief (`/brief`), Sunday 7:00 PM IST Weekly Review (`/review`), personal notes (`/note`, `/notes`, `/findnote`), untimed tasks (`/todo`), Job Tracker (`/jobs`, `/jobstatus`), CSV export (`/export`), Contacts with **Send / Cancel** safety confirmation (`/call`, `/msg`), Google Calendar (`calendar.events` scope only), and search-only `/book` links.
+- **Memory, Rate Limits & Usage Alert:** Keeps the last 10 messages per chat, handles Gemini `429` errors gracefully, and tracks daily Gemini API requests (including voice notes and news summaries) with an automatic **80%** warning.
 
 ---
 
@@ -20,25 +19,29 @@ A zero-cost, single-user personal AI assistant on Telegram built with `python-te
 AK-Agent/
 ├── bot/
 │   ├── __init__.py
-│   ├── calendar_service.py  # Google Calendar OAuth + event creation + booking search links
+│   ├── briefs.py            # Morning brief, news digest, Sunday weekly review, CSV export
+│   ├── calendar_service.py  # Google Calendar OAuth (calendar.events) + today list + booking links
 │   ├── config.py            # .env loader, secret-redacting logging, vocab.txt loader
 │   ├── contacts.py          # contacts.json / CONTACTS_JSON Tamil/English alias lookup
 │   ├── db.py                # SQLAlchemy Core persistence (SQLite local or PostgreSQL cloud)
-│   ├── gemini_service.py    # Gemini audio transcription, chat memory, tool calling, 429 handling
-│   ├── handlers.py          # Telegram commands, voice/text handlers, inline reminder buttons
+│   ├── gemini_service.py    # Gemini voice, grounded news summaries, memory, tool calling, 429
+│   ├── handlers.py          # Telegram commands, voice/text handlers, confirmation callbacks
 │   ├── health.py            # Built-in HTTP /health server when PORT is set (Render)
-│   ├── main.py              # Application wiring, menu sync & long polling entrypoint
-│   ├── scheduler.py         # APScheduler AsyncIOScheduler + SQLAlchemy job store
+│   ├── main.py              # Application wiring, brief jobs, menu sync & polling entrypoint
+│   ├── news_service.py      # feedparser RSS fetcher, deduplication, 15m DB cache, watchlist
+│   ├── scheduler.py         # APScheduler (misfire_grace=86400, overdue nudges, briefs)
 │   └── tools.py             # Gemini function-calling registry & implementations
 ├── deploy/
 │   └── ak-assistant.service # systemd unit for Always-Free Linux VMs
 ├── tests/
 │   ├── test_cloud_support.py
 │   ├── test_features.py
+│   ├── test_improvements.py
 │   └── test_voice_and_reminders.py
 ├── .env.example
 ├── .gitignore
 ├── contacts.example.json
+├── feeds.json
 ├── pytest.ini
 ├── requirements.txt
 ├── run.bat
@@ -109,6 +112,9 @@ AK-Agent/
 | `TIMEZONE` | No | `Asia/Kolkata` | IANA timezone for reminders and calendar events |
 | `MAX_VOICE_SECONDS` | No | `300` | Max accepted Telegram voice note duration in seconds |
 | `DEFAULT_TRANSCRIPTION_MODE` | No | `tamil` | Initial `/mode` (`tamil`, `tanglish`, or `english`) |
+| `DEFAULT_NEWS_MODE` | No | `tamil` | Initial `/newsmode` (`tamil`, `tanglish`, or `english`) |
+| `COMPANY_WATCHLIST` | No | *(empty)* | Optional comma-separated watchlist overriding `feeds.json` |
+| `USE_SEARCH_GROUNDING` | No | `false` | Set `true` to enable Gemini Google Search grounding (`"what happened with X"`); warns in `/usage` |
 | `DAILY_USAGE_LIMIT` | No | `250` | Daily Gemini request budget for the 80% warning alert |
 | `DATABASE_URL` | Cloud only | *(empty -> SQLite)* | Supabase/PostgreSQL URI; special chars in passwords and Supabase TLS are handled automatically |
 | `PORT` | Cloud only | *(unset)* | Auto-set by Render (`10000`); starts the built-in `/health` HTTP server |
@@ -119,6 +125,7 @@ AK-Agent/
 | `SCHEDULER_DB_PATH` | No | `data/scheduler.db` | Local APScheduler SQLite DB path (used when `DATABASE_URL` is unset) |
 | `VOCAB_FILE` | No | `vocab.txt` | Path to custom vocabulary file |
 | `CONTACTS_FILE` | No | `contacts.json` | Path to local contacts JSON file |
+| `FEEDS_FILE` | No | `feeds.json` | Path to RSS categories and `company_watchlist` JSON file |
 | `GOOGLE_CREDENTIALS_FILE` | No | `credentials.json` | Path to Google OAuth desktop client JSON |
 | `GOOGLE_TOKEN_FILE` | No | `token.json` | Path to saved Google Calendar OAuth token JSON |
 
@@ -252,26 +259,62 @@ journalctl -u ak-assistant -f
 
 ---
 
+## News Feeds Configuration (`feeds.json`)
+
+[feeds.json](file:///d:/AK-Agent/feeds.json) configures RSS news sources and your highlighted watchlist:
+
+- **`company_watchlist`**: List of company/product names (e.g. `"Dolby"`, `"Netflix"`, `"IMAX"`, `"Sony"`, `"Apple"`, `"NVIDIA"`, `"Zoho"`). Matching headlines are highlighted with `⭐ [...]` and prioritized. Override anytime via `COMPANY_WATCHLIST` in `.env` / Render.
+- **`categories`**: Dictionary mapping category names to lists of public RSS URLs:
+  - `india`, `tamilnadu`, `world`, `business`, `tech`, `cinema_media` (digital cinema, streaming, Dolby, post-production industry news).
+- You can freely add, remove, or edit feeds in `feeds.json`. Fetched feeds are deduplicated, capped at the 5 newest items per category (`/news`) or 3 (`/newsbrief`), cached for **15 minutes** in SQLite/PostgreSQL, and summarized in **one** Gemini call using only the RSS text.
+
+---
+
 ## Bot Commands
 
 | Command | Description |
 | --- | --- |
-| `/start` or `/help` | Show available commands and current voice mode |
-| `/mode` | Show current transcription mode |
-| `/mode tamil` | Tamil script for Tamil words, English words stay English (default) |
-| `/mode tanglish` | Everything in Roman/Latin letters |
-| `/mode english` | Translate speech to English |
-| `/list` | List all pending reminders |
-| `/list job` / `work` / `personal` | List pending reminders filtered by category |
+| `/start` or `/help` | Show available commands and current settings |
+| `/mode [tamil\|tanglish\|english]` | Show or switch voice transcription mode (default `tamil`) |
+| `/autoconfirm [on\|off]` | Toggle immediate reminder scheduling vs. Confirm/Change time/Cancel buttons (default `off`) |
+| `/list [job\|work\|personal]` | List active pending reminders (optionally filtered by category) |
 | `/today` | List today's pending reminders |
 | `/delete <id>` | Delete a scheduled reminder |
+| `/news [category\|keyword]` | Top headlines or filtered news with grounded summaries & source links |
+| `/newsmode [tamil\|tanglish\|english]` | Language for news summaries (default `tamil`, keeps product/company names in English) |
+| `/newsbrief [on\|off\|time HH:MM]` | Toggle daily news digest or set its IST time (default `08:00`) |
+| `/brief [on\|off\|time HH:MM\|now]` | Toggle 8:00 AM IST morning brief, change its time, or preview now |
+| `/note <text>` | Save a personal note (voice transcripts also get a **Save as note** button) |
+| `/notes` | List recent notes |
+| `/findnote <word>` | Search saved notes by keyword |
+| `/todo add <text>` / `list` / `done <id>` | Manage untimed tasks separately from timed reminders |
 | `/jobs` | List tracked job applications and follow-up dates |
 | `/jobstatus <id> <status>` | Update a tracked job status (`interview`, `offer`, etc.) |
 | `/call <name>` | Look up a contact's tappable phone number (zero Gemini quota) |
-| `/msg <name> <text>` | Send via Telegram or generate a `wa.me` link (zero Gemini quota) |
+| `/msg <name> <text>` | Prepare a Telegram or `wa.me` message with **Send / Cancel** confirmation |
 | `/book <query>` | Get search-only booking links (zero Gemini quota) |
-| `/usage` | Show today's Gemini API request and voice note count |
+| `/review` | Show weekly review summary (runs automatically Sundays 7:00 PM IST) |
+| `/export` | Export all reminders, jobs, notes, and tasks as a CSV file |
+| `/usage` | Show today's Gemini API request count, voice count, and grounding status |
 | `/clear` | Clear short-term per-chat memory (last 10 messages) |
+
+---
+
+## Known Limitations
+
+- **Render Free Tier:** Spins down after 15 minutes with no HTTP traffic unless pinged by `cron-job.org` or UptimeRobot on `/health`. While asleep, long polling pauses and scheduled reminders/briefs wait until Render wakes up (recoverable within `misfire_grace_time=86400`s). Render's local filesystem is ephemeral, so `DATABASE_URL` (Supabase/Postgres) is required on Render to keep reminders, notes, tasks, and jobs across restarts.
+- **Gemini Free Tier Quotas & Data Use:** Free-tier keys on Google AI Studio have per-minute (RPM) and per-day (RPD) limits that trigger `429` errors if exceeded, and prompts/audio sent on the free tier may be subject to Google's free-tier data usage policies. Enabling `USE_SEARCH_GROUNDING=true` uses Google Search grounding, which may carry separate free-tier quota or billing limits.
+- **Public RSS Feeds:** Third-party RSS endpoints can change URLs, rate-limit, block cloud user-agents (`403`), time out, or publish thin/headline-only descriptions (when feed text is thin, the bot explicitly states so rather than inventing facts).
+
+---
+
+## Troubleshooting
+
+- **Bot stops replying after 15 minutes on Render:** Make sure `cron-job.org` or UptimeRobot is pinging `https://<your-render-app>.onrender.com/health` every 5 minutes.
+- **Supabase connection fails (`@` in password or SSL certificate error):** `bot/db.py` automatically percent-encodes special characters in passwords and uses `sslmode=require` TLS behavior for remote poolers. Ensure you used Supabase's **Session pooler** URI (port `5432`, IPv4-compatible).
+- **Telegram `Conflict: terminated by other getUpdates request`:** Two instances of `bot.main` are polling with the same `TELEGRAM_BOT_TOKEN`. Stop the local bot before running on Render/VM.
+- **Gemini `429` errors:** Free-tier RPM/RPD limit hit; wait a minute or check `/usage` (news results are cached for 15 minutes in the DB to conserve quota).
+- **Google Calendar says `not configured` / `token.json missing`:** Place `credentials.json` in the project root and run `.\.venv\Scripts\python.exe -m bot.calendar_service` once locally; for Render, paste `token.json` contents into `GOOGLE_TOKEN_JSON`.
 
 ---
 

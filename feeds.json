@@ -1,0 +1,42 @@
+{
+  "company_watchlist": [
+    "Dolby",
+    "Netflix",
+    "IMAX",
+    "Sony",
+    "Apple",
+    "NVIDIA",
+    "Zoho"
+  ],
+  "categories": {
+    "india": [
+      "https://www.thehindu.com/news/national/feeder/default.rss",
+      "https://indianexpress.com/section/india/feed/",
+      "https://feeds.bbci.co.uk/news/world/asia/india/rss.xml"
+    ],
+    "tamilnadu": [
+      "https://www.thehindu.com/news/states/tamil-nadu/feeder/default.rss",
+      "https://timesofindia.indiatimes.com/rssfeeds/-2128833038.cms"
+    ],
+    "world": [
+      "https://feeds.bbci.co.uk/news/world/rss.xml",
+      "https://feeds.npr.org/1004/rss.xml"
+    ],
+    "business": [
+      "https://feeds.bbci.co.uk/news/business/rss.xml",
+      "https://www.livemint.com/rss/companies",
+      "https://economictimes.indiatimes.com/rssfeedsdefault.cms"
+    ],
+    "tech": [
+      "https://feeds.arstechnica.com/arstechnica/index",
+      "https://www.theverge.com/rss/index.xml"
+    ],
+    "cinema_media": [
+      "https://variety.com/feed/",
+      "https://www.hollywoodreporter.com/feed/",
+      "https://www.indiewire.com/feed/",
+      "https://www.redsharknews.com/rss.xml",
+      "https://ymcinema.com/feed/"
+    ]
+  }
+}

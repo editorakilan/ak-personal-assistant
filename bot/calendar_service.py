@@ -155,6 +155,36 @@ class CalendarService:
             location,
         )
 
+    def _list_today_events_sync(self) -> dict[str, Any]:
+        creds = self._load_credentials()
+        if creds is None:
+            return {"ok": False, "events": [], "error": "Google Calendar not connected."}
+
+        now = datetime.now(self.tz)
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        day_end = day_start + timedelta(days=1)
+
+        service = build("calendar", "v3", credentials=creds, cache_discovery=False)
+        resp = (
+            service.events()
+            .list(
+                calendarId="primary",
+                timeMin=day_start.isoformat(),
+                timeMax=day_end.isoformat(),
+                singleEvents=True,
+                orderBy="startTime",
+            )
+            .execute()
+        )
+        events = []
+        for item in resp.get("items", []):
+            start_raw = item.get("start", {}).get("dateTime") or item.get("start", {}).get("date") or ""
+            events.append({"summary": item.get("summary", "(No title)"), "start": start_raw})
+        return {"ok": True, "events": events}
+
+    async def list_today_events(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self._list_today_events_sync)
+
 
 def build_booking_links(query: str) -> dict[str, Any]:
     """Return informational search links only (no payments or checkout)."""

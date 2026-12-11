@@ -68,6 +68,10 @@ class Settings:
     contacts_json_env: str = ""
     google_credentials_json_env: str = ""
     google_token_json_env: str = ""
+    feeds_file: Path = Path("feeds.json")
+    company_watchlist_env: str = ""
+    use_search_grounding: bool = False
+    default_news_mode: str = "tamil"
 
     @property
     def tz(self) -> ZoneInfo:
@@ -105,6 +109,13 @@ def load_settings(env_path: str | Path | None = None, require_secrets: bool = Tr
     port_raw = os.getenv("PORT", "").strip()
     port = int(port_raw) if port_raw else None
 
+    default_news_mode = os.getenv("DEFAULT_NEWS_MODE", "tamil").strip().lower()
+    if default_news_mode not in VALID_MODES:
+        default_news_mode = "tamil"
+
+    grounding_raw = os.getenv("USE_SEARCH_GROUNDING", "false").strip().lower()
+    use_search_grounding = grounding_raw in ("1", "true", "yes", "on")
+
     return Settings(
         telegram_bot_token=token,
         telegram_chat_id=chat_id,
@@ -125,6 +136,10 @@ def load_settings(env_path: str | Path | None = None, require_secrets: bool = Tr
         contacts_json_env=os.getenv("CONTACTS_JSON", "").strip(),
         google_credentials_json_env=os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip(),
         google_token_json_env=os.getenv("GOOGLE_TOKEN_JSON", "").strip(),
+        feeds_file=Path(os.getenv("FEEDS_FILE", "feeds.json")),
+        company_watchlist_env=os.getenv("COMPANY_WATCHLIST", "").strip(),
+        use_search_grounding=use_search_grounding,
+        default_news_mode=default_news_mode,
     )
 
 

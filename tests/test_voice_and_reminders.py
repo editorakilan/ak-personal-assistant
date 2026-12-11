@@ -148,6 +148,8 @@ async def test_voice_triggers_reminder_tool_and_usage_warning(tmp_path: Path):
     bot = SimpleNamespace(send_message=AsyncMock())
     scheduler.start(bot=bot, chat_id=settings.telegram_chat_id)
 
+    # Voice triggers reminder creation (with autoconfirm on for immediate scheduling)
+    db.set_autoconfirm(True)
     try:
         future_iso = (datetime.now(settings.tz) + timedelta(days=1)).replace(hour=6, minute=0, second=0, microsecond=0).isoformat()
         fc = SimpleNamespace(
@@ -171,7 +173,15 @@ async def test_voice_triggers_reminder_tool_and_usage_warning(tmp_path: Path):
             ]
         )
         gemini = GeminiService(settings=settings, db=db, client=fake_client)
-        tools = ToolRegistry(ToolContext(db=db, scheduler=scheduler, tz=settings.tz, chat_id=settings.telegram_chat_id))
+        tools = ToolRegistry(
+            ToolContext(
+                db=db,
+                scheduler=scheduler,
+                tz=settings.tz,
+                chat_id=settings.telegram_chat_id,
+                pending_ui_actions=[],
+            )
+        )
         handlers = AssistantHandlers(settings=settings, db=db, scheduler=scheduler, gemini=gemini, tools=tools)
 
         async def fake_download(buf: bytearray):
@@ -222,6 +232,8 @@ async def test_reminder_persists_across_restart_and_fires_buttons(tmp_path: Path
     # Scheduler 2 boots from same SQLite job store
     sched2 = ReminderScheduler(settings.scheduler_db_path, db=db, tz=settings.tz)
     sched2.start(bot=bot, chat_id=settings.telegram_chat_id)
+    # Voice triggers reminder creation (with autoconfirm on for immediate scheduling)
+    db.set_autoconfirm(True)
     try:
         persisted_job = sched2.scheduler.get_job(f"reminder_{rem.id}")
         assert persisted_job is not None
@@ -256,6 +268,8 @@ async def test_mode_list_delete_memory_and_429(tmp_path: Path):
     bot = SimpleNamespace(send_message=AsyncMock())
     scheduler.start(bot=bot, chat_id=settings.telegram_chat_id)
 
+    # Voice triggers reminder creation (with autoconfirm on for immediate scheduling)
+    db.set_autoconfirm(True)
     try:
         fake_client = FakeGeminiClient([RuntimeError("429 RESOURCE_EXHAUSTED")])
         gemini = GeminiService(settings=settings, db=db, client=fake_client)

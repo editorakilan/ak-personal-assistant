@@ -85,16 +85,17 @@ async def test_contacts_call_and_send_message(tmp_path: Path):
     scheduler = ReminderScheduler(settings.scheduler_db_path, db=db, tz=settings.tz)
     bot = SimpleNamespace(send_message=AsyncMock())
     contacts = ContactsBook(contacts_file)
-    tools = ToolRegistry(
-        ToolContext(
-            db=db,
-            scheduler=scheduler,
-            tz=settings.tz,
-            chat_id=settings.telegram_chat_id,
-            bot=bot,
-            contacts=contacts,
-        )
+    ctx = ToolContext(
+        db=db,
+        scheduler=scheduler,
+        tz=settings.tz,
+        chat_id=settings.telegram_chat_id,
+        bot=bot,
+        contacts=contacts,
     )
+    tools = ToolRegistry(ctx)
+    gemini = GeminiService(settings=settings, db=db, client=FakeGeminiClient([]))
+    handlers = AssistantHandlers(settings=settings, db=db, scheduler=scheduler, gemini=gemini, tools=tools, tool_ctx=ctx)
 
     # Tamil alias lookup for call_contact
     call_res = await tools.execute("call_contact", {"name": "அம்மா"})
@@ -102,16 +103,38 @@ async def test_contacts_call_and_send_message(tmp_path: Path):
     assert call_res["phone"] == "+919876543210"
     assert "+919876543210" in call_res["display"]
 
-    # send_message without telegram_id returns wa.me link
+    # send_message without telegram_id prepares pending confirmation (does NOT send yet)
     wa_res = await tools.execute("send_message", {"name": "Mom", "text": "Reached home!"})
     assert wa_res["ok"] is True
-    assert wa_res["channel"] == "whatsapp_link"
-    assert wa_res["whatsapp_link"] == "https://wa.me/919876543210?text=Reached%20home%21"
+    assert wa_res["awaiting_confirmation"] is True
+    wa_query = SimpleNamespace(
+        data=f"msgsend:send:{wa_res['pending_message_id']}",
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+        message=SimpleNamespace(text="Confirm"),
+    )
+    await handlers.message_send_callback_handler(
+        SimpleNamespace(effective_chat=SimpleNamespace(id=settings.telegram_chat_id), callback_query=wa_query),
+        SimpleNamespace(bot=bot),
+    )
+    assert "https://wa.me/919876543210?text=Reached%20home%21" in wa_query.edit_message_text.call_args[0][0]
 
-    # send_message with telegram_id sends directly on Telegram
+    # send_message with telegram_id waits for Send button before calling bot.send_message
     tg_res = await tools.execute("send_message", {"name": "கார்த்திக்", "text": "Call me when free"})
     assert tg_res["ok"] is True
-    assert tg_res["channel"] == "telegram"
+    assert tg_res["awaiting_confirmation"] is True
+    bot.send_message.assert_not_awaited()
+
+    tg_query = SimpleNamespace(
+        data=f"msgsend:send:{tg_res['pending_message_id']}",
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+        message=SimpleNamespace(text="Confirm"),
+    )
+    await handlers.message_send_callback_handler(
+        SimpleNamespace(effective_chat=SimpleNamespace(id=settings.telegram_chat_id), callback_query=tg_query),
+        SimpleNamespace(bot=bot),
+    )
     bot.send_message.assert_awaited_once_with(chat_id=555666777, text="Call me when free")
 
 
@@ -204,18 +227,17 @@ async def test_extra_menu_commands(tmp_path: Path):
 
     try:
         contacts = ContactsBook(contacts_file)
-        tools = ToolRegistry(
-            ToolContext(
-                db=db,
-                scheduler=scheduler,
-                tz=settings.tz,
-                chat_id=settings.telegram_chat_id,
-                bot=bot,
-                contacts=contacts,
-            )
+        ctx = ToolContext(
+            db=db,
+            scheduler=scheduler,
+            tz=settings.tz,
+            chat_id=settings.telegram_chat_id,
+            bot=bot,
+            contacts=contacts,
         )
+        tools = ToolRegistry(ctx)
         gemini = GeminiService(settings=settings, db=db, client=FakeGeminiClient([]))
-        handlers = AssistantHandlers(settings=settings, db=db, scheduler=scheduler, gemini=gemini, tools=tools)
+        handlers = AssistantHandlers(settings=settings, db=db, scheduler=scheduler, gemini=gemini, tools=tools, tool_ctx=ctx)
 
         # Verify BOT_COMMANDS includes all menu commands
         cmd_names = {c.command for c in BOT_COMMANDS}
@@ -248,11 +270,25 @@ async def test_extra_menu_commands(tmp_path: Path):
         await handlers.call_cmd(call_upd, SimpleNamespace(args=["Mom"]))
         assert "+919876543210" in call_msg.reply_text.call_args[0][0]
 
-        # /msg returns wa.me link
+        # /msg shows confirmation buttons first, then Send reveals wa.me link
         msg_obj = SimpleNamespace(reply_text=AsyncMock(), text="/msg Amma | On the way")
         msg_upd = SimpleNamespace(effective_chat=SimpleNamespace(id=settings.telegram_chat_id), message=msg_obj)
         await handlers.msg_cmd(msg_upd, SimpleNamespace(args=["Amma", "|", "On", "the", "way"]))
-        assert "https://wa.me/919876543210?text=On%20the%20way" in msg_obj.reply_text.call_args[0][0]
+        confirm_text = msg_obj.reply_text.call_args[0][0]
+        assert "Confirm Message" in confirm_text
+        assert "On the way" in confirm_text
+        pm_id = db.get_pending_message(1).id
+        send_q = SimpleNamespace(
+            data=f"msgsend:send:{pm_id}",
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+            message=SimpleNamespace(text=confirm_text),
+        )
+        await handlers.message_send_callback_handler(
+            SimpleNamespace(effective_chat=SimpleNamespace(id=settings.telegram_chat_id), callback_query=send_q),
+            SimpleNamespace(bot=bot),
+        )
+        assert "https://wa.me/919876543210?text=On%20the%20way" in send_q.edit_message_text.call_args[0][0]
 
         # /book returns search links
         book_msg = SimpleNamespace(reply_text=AsyncMock())
