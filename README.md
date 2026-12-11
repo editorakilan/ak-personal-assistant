@@ -1,6 +1,6 @@
 # Personal AI Assistant Telegram Bot
 
-A zero-cost, single-user personal AI assistant on Telegram built with `python-telegram-bot` (long polling), `google-genai` (Gemini free tier), `APScheduler` with SQLite persistence, and `python-dotenv`.
+A zero-cost, single-user personal AI assistant on Telegram built with `python-telegram-bot` (long polling), `google-genai` (Gemini free tier), `APScheduler` with SQLite/PostgreSQL persistence, and `python-dotenv`.
 
 ## Features
 
@@ -22,22 +22,28 @@ AK-Agent/
 │   ├── __init__.py
 │   ├── calendar_service.py  # Google Calendar OAuth + event creation + booking search links
 │   ├── config.py            # .env loader, secret-redacting logging, vocab.txt loader
-│   ├── contacts.py          # contacts.json Tamil/English alias lookup, tappable phone, wa.me/TG
-│   ├── db.py                # SQLite schema & CRUD (reminders, jobs, memory, usage, settings)
+│   ├── contacts.py          # contacts.json / CONTACTS_JSON Tamil/English alias lookup
+│   ├── db.py                # SQLAlchemy Core persistence (SQLite local or PostgreSQL cloud)
 │   ├── gemini_service.py    # Gemini audio transcription, chat memory, tool calling, 429 handling
 │   ├── handlers.py          # Telegram commands, voice/text handlers, inline reminder buttons
-│   ├── main.py              # Application wiring & long polling entrypoint
-│   ├── scheduler.py         # APScheduler AsyncIOScheduler + SQLAlchemy SQLite job store
+│   ├── health.py            # Built-in HTTP /health server when PORT is set (Render)
+│   ├── main.py              # Application wiring, menu sync & long polling entrypoint
+│   ├── scheduler.py         # APScheduler AsyncIOScheduler + SQLAlchemy job store
 │   └── tools.py             # Gemini function-calling registry & implementations
+├── deploy/
+│   └── ak-assistant.service # systemd unit for Always-Free Linux VMs
 ├── tests/
+│   ├── test_cloud_support.py
 │   ├── test_features.py
 │   └── test_voice_and_reminders.py
 ├── .env.example
 ├── .gitignore
 ├── contacts.example.json
+├── pytest.ini
 ├── requirements.txt
 ├── run.bat
 ├── run.ps1
+├── run.sh
 └── vocab.txt
 ```
 
@@ -92,6 +98,32 @@ AK-Agent/
 
 ---
 
+## Environment Variables Reference (`.env` / Render)
+
+| Variable | Required | Default | Description & Where to Get It |
+| --- | --- | --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Yes | — | Bot token from `@BotFather` (`/newbot`) |
+| `TELEGRAM_CHAT_ID` | Yes | — | Your numeric Telegram ID from `@userinfobot` (only this chat can use the bot) |
+| `GEMINI_API_KEY` | Yes | — | Free API key from [Google AI Studio](https://aistudio.google.com/) |
+| `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | Gemini model (`gemini-3.5-flash-lite` or `gemini-3.5-flash`) |
+| `TIMEZONE` | No | `Asia/Kolkata` | IANA timezone for reminders and calendar events |
+| `MAX_VOICE_SECONDS` | No | `300` | Max accepted Telegram voice note duration in seconds |
+| `DEFAULT_TRANSCRIPTION_MODE` | No | `tamil` | Initial `/mode` (`tamil`, `tanglish`, or `english`) |
+| `DAILY_USAGE_LIMIT` | No | `250` | Daily Gemini request budget for the 80% warning alert |
+| `DATABASE_URL` | Cloud only | *(empty -> SQLite)* | Supabase/PostgreSQL URI; special chars in passwords and Supabase TLS are handled automatically |
+| `PORT` | Cloud only | *(unset)* | Auto-set by Render (`10000`); starts the built-in `/health` HTTP server |
+| `CONTACTS_JSON` | No | *(empty)* | Single-line JSON array of contacts for cloud hosts without `contacts.json` |
+| `GOOGLE_CREDENTIALS_JSON` | No | *(empty)* | Contents of `credentials.json` for cloud hosts |
+| `GOOGLE_TOKEN_JSON` | No | *(empty)* | Contents of `token.json` for cloud hosts |
+| `DATABASE_PATH` | No | `data/assistant.db` | Local SQLite DB file path (used when `DATABASE_URL` is unset) |
+| `SCHEDULER_DB_PATH` | No | `data/scheduler.db` | Local APScheduler SQLite DB path (used when `DATABASE_URL` is unset) |
+| `VOCAB_FILE` | No | `vocab.txt` | Path to custom vocabulary file |
+| `CONTACTS_FILE` | No | `contacts.json` | Path to local contacts JSON file |
+| `GOOGLE_CREDENTIALS_FILE` | No | `credentials.json` | Path to Google OAuth desktop client JSON |
+| `GOOGLE_TOKEN_FILE` | No | `token.json` | Path to saved Google Calendar OAuth token JSON |
+
+---
+
 ## Running the Bot
 
 ### Windows (PowerShell or CMD)
@@ -118,7 +150,7 @@ chmod +x run.sh
 If you don't want to add any credit/debit card, you can host the bot 24/7 for **$0** using three no-card free services:
 
 1. **Free Postgres Database — [Supabase](https://supabase.com/)** (no card, keeps reminders/jobs/memory across restarts):
-   - Create a free project -> **Connect** -> copy the **Session pooler** or **Direct connection** PostgreSQL URI (`postgresql://...`).
+   - Create a free project -> **Connect** -> choose **Type: URI** and **Method: Session pooler** (`port 5432`) -> copy the `postgresql://...` URI and replace `[YOUR-DATABASE-PASSWORD]` with your password. (Passwords with special characters like `@` and Supabase's TLS certificate chain are handled automatically.)
 2. **Free Bot Hosting — [Render](https://render.com/)** (no card, 750 free hours/month):
    - **New + -> Web Service** -> connect your GitHub repo.
    - **Runtime:** Python 3
@@ -131,14 +163,30 @@ If you don't want to add any credit/debit card, you can host the bot 24/7 for **
      - `TELEGRAM_CHAT_ID` = your chat ID
      - `GEMINI_API_KEY` = your AI Studio key
      - `GEMINI_MODEL` = `gemini-3.5-flash-lite`
-     - `DATABASE_URL` = your Supabase PostgreSQL URI
+     - `DATABASE_URL` = your Supabase Session Pooler URI
      - *(Optional)* `CONTACTS_JSON` = JSON string of your contacts array
      - *(Optional)* `GOOGLE_TOKEN_JSON` = contents of `token.json`
      *(Render sets `PORT` automatically, which starts the built-in `/health` HTTP server.)*
-3. **Free Keep-Alive — [cron-job.org](https://cron-job.org/)** (no card, prevents Render Free from sleeping after 15 min idle):
-   - Create a free cron job hitting `https://<your-render-app>.onrender.com/health` every **5 minutes** (this also pings Postgres so Supabase stays active).
+3. **Optional Keep-Alive — [cron-job.org](https://cron-job.org/)** (no card):
+   - Render's Free plan sleeps after **15 minutes** without HTTP traffic (while asleep, scheduled reminders won't fire until Render wakes up).
+   - To keep it awake 24/7, create a free cron job hitting `https://<your-render-app>.onrender.com/health` every **5 minutes** (this also keeps Supabase active).
 
 > **Important:** Stop the bot on your laptop before starting Render, since only one instance can poll Telegram with the same bot token at a time.
+
+---
+
+## Updating & Adding Features Later
+
+When your bot is hosted on Render (connected to GitHub):
+1. Open `d:/AK-Agent` in Antigravity (or your editor) and make your changes.
+2. Run tests locally: `.\.venv\Scripts\python.exe -m pytest -v`
+3. Commit and push to GitHub:
+   ```powershell
+   git add .
+   git commit -m "Describe your change"
+   git push
+   ```
+4. **Render automatically detects the push and redeploys your live bot in ~1–2 minutes**—no manual server steps needed.
 
 ---
 
