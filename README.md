@@ -109,6 +109,7 @@ AK-Agent/
 | `TELEGRAM_CHAT_ID` | Yes | — | Your numeric Telegram ID from `@userinfobot` (only this chat can use the bot) |
 | `GEMINI_API_KEY` | Yes | — | Free API key from [Google AI Studio](https://aistudio.google.com/) |
 | `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | Gemini model (`gemini-3.5-flash-lite` or `gemini-3.5-flash`) |
+| `GEMINI_TRANSCRIBE_MODEL` | No | `gemini-3.5-flash` | Dedicated model for Tamil/Tanglish voice & audio transcription (falls back to `GEMINI_MODEL`) |
 | `TIMEZONE` | No | `Asia/Kolkata` | IANA timezone for reminders and calendar events |
 | `MAX_VOICE_SECONDS` | No | `300` | Max accepted Telegram voice note duration in seconds |
 | `DEFAULT_TRANSCRIPTION_MODE` | No | `tamil` | Initial `/mode` (`tamil`, `tanglish`, or `english`) |

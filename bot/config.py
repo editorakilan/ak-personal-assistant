@@ -72,6 +72,7 @@ class Settings:
     company_watchlist_env: str = ""
     use_search_grounding: bool = False
     default_news_mode: str = "tamil"
+    gemini_transcribe_model: str = "gemini-3.5-flash"
 
     @property
     def tz(self) -> ZoneInfo:
@@ -140,6 +141,9 @@ def load_settings(env_path: str | Path | None = None, require_secrets: bool = Tr
         company_watchlist_env=os.getenv("COMPANY_WATCHLIST", "").strip(),
         use_search_grounding=use_search_grounding,
         default_news_mode=default_news_mode,
+        gemini_transcribe_model=(
+            os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
+        ),
     )
 
 

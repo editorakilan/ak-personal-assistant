@@ -19,18 +19,37 @@ logger = logging.getLogger(__name__)
 
 MODE_INSTRUCTIONS = {
     "tamil": (
-        "Transcribe the audio accurately. Speech may be Tamil, English, or Tanglish (Tamil mixed with English). "
-        "Write Tamil words in Tamil script (தமிழ்) and keep English words in English (Latin script). "
-        "Do NOT translate Tamil into English or romanize Tamil words."
+        "You are an expert Tamil-English speech-to-text transcriber.\n"
+        "Transcribe the spoken audio VERBATIM. Speech may be colloquial spoken Tamil (பேச்சுத் தமிழ்), "
+        "English, or Tanglish (Tamil mixed with English).\n"
+        "Rules:\n"
+        "1. Write all Tamil words in accurate Tamil script (தமிழ்), preserving natural spoken forms "
+        "(e.g. நாளைக்கு, இன்னைக்கு, காலையில, சாயங்காலம், மணிக்கு, போகணும், பண்ணு, இருக்கு, சொல்லு).\n"
+        "2. Do NOT rewrite colloquial Tamil into formal literary Tamil, and do NOT romanize Tamil words.\n"
+        "3. Keep English words, numbers, times, brand/company names, and technical terms in English Latin script.\n"
+        "4. Transcribe only what is actually heard; never invent extra words.\n"
+        "Examples:\n"
+        "- நாளைக்கு 6 மணிக்கு gym போகணும்\n"
+        "- Monday morning 10 o'clock client call இருக்கு, reminder set பண்ணு"
     ),
     "tanglish": (
-        "Transcribe the audio accurately in Tanglish. Speech may be Tamil, English, or Tanglish. "
-        "Write EVERYTHING in Roman/Latin letters as spoken (for example: 'naalaiku 6 mani ku meeting iruku'). "
-        "Do NOT use Tamil script."
+        "You are an expert Tamil-English speech-to-text transcriber.\n"
+        "Transcribe the spoken audio VERBATIM in Tanglish (Roman/Latin letters only).\n"
+        "Rules:\n"
+        "1. Write EVERYTHING in Roman/Latin script — never use Tamil script.\n"
+        "2. Use clear, natural phonetic spelling for spoken Tamil words "
+        "(e.g. naalaiku, inniku, kaalaila, saayangaalam, mani ku, poganum, pannu, irukku, sollu).\n"
+        "3. Keep English words, numbers, times, brand/company names, and technical terms in standard English spelling.\n"
+        "4. Transcribe only what is actually heard; never invent extra words.\n"
+        "Examples:\n"
+        "- naalaiku 6 mani ku gym poganum\n"
+        "- Monday morning 10 o'clock client call irukku, reminder set pannu"
     ),
     "english": (
-        "Transcribe the audio and translate the full spoken message into clear, natural English. "
-        "Preserve all names, times, dates, numbers, and technical terms accurately."
+        "You are an expert Tamil, Tanglish, and English speech translator.\n"
+        "Listen carefully to the spoken audio (which may be colloquial Tamil, Tanglish, or English) "
+        "and output a faithful, natural English translation.\n"
+        "Preserve all names, dates, times, numbers, and technical terms accurately without adding extra details."
     ),
 }
 
@@ -109,22 +128,38 @@ class GeminiService:
         prompt = (
             f"{MODE_INSTRUCTIONS[mode_norm]}"
             f"{self._vocab_block()}\n\n"
-            "Return ONLY the transcribed text with no extra commentary or markdown."
+            "Return ONLY the final transcript text with no quotes, labels, or extra commentary."
         )
         audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=mime_type or "audio/ogg")
 
-        try:
-            response = await self.client.aio.models.generate_content(
-                model=self.settings.gemini_model,
-                contents=[audio_part, prompt],
-                config=types.GenerateContentConfig(temperature=0.1),
-            )
-        except Exception as exc:
-            if is_rate_limit_error(exc):
-                raise GeminiRateLimitError(
-                    "⏳ Gemini free-tier rate limit reached (429). Please wait a minute and try again."
-                ) from exc
-            raise
+        primary_model = self.settings.gemini_transcribe_model or self.settings.gemini_model
+        models_to_try = [primary_model]
+        if self.settings.gemini_model and self.settings.gemini_model != primary_model:
+            models_to_try.append(self.settings.gemini_model)
+
+        response = None
+        last_exc: Exception | None = None
+        for model_name in models_to_try:
+            try:
+                response = await self.client.aio.models.generate_content(
+                    model=model_name,
+                    contents=[audio_part, prompt],
+                    config=types.GenerateContentConfig(temperature=0.0),
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                if model_name != models_to_try[-1]:
+                    logger.warning("Transcribe model %s failed; falling back to %s", model_name, models_to_try[-1])
+                    continue
+                if is_rate_limit_error(exc):
+                    raise GeminiRateLimitError(
+                        "⏳ Gemini free-tier rate limit reached (429). Please wait a minute and try again."
+                    ) from exc
+                raise
+
+        if response is None and last_exc is not None:
+            raise last_exc
 
         warning = self._record_usage_and_warning(is_voice=True)
         transcript = (response.text or "").strip()

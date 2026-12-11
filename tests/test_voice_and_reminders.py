@@ -105,7 +105,22 @@ async def test_voice_transcription_modes_and_vocab(tmp_path: Path):
 
     t3, _ = await gemini.transcribe_voice(b"fake-ogg-bytes", mode="english")
     assert "meeting tomorrow" in t3
-    assert "translate" in fake_client.calls[2]["contents"][1].lower()
+    assert "translation" in fake_client.calls[2]["contents"][1].lower()
+    assert fake_client.calls[0]["model"] == "gemini-3.5-flash"
+    assert fake_client.calls[0]["config"].temperature == 0.0
+
+    # Fallback to gemini_model when gemini_transcribe_model errors
+    fb_client = FakeGeminiClient(
+        [
+            RuntimeError("429 RESOURCE_EXHAUSTED"),
+            SimpleNamespace(text="fallback ok", function_calls=[]),
+        ]
+    )
+    fb_gemini = GeminiService(settings=settings, db=db, client=fb_client)
+    fb_txt, _ = await fb_gemini.transcribe_voice(b"fake-ogg-bytes", mode="tanglish")
+    assert fb_txt == "fallback ok"
+    assert fb_client.calls[0]["model"] == "gemini-3.5-flash"
+    assert fb_client.calls[1]["model"] == "gemini-2.5-flash-lite"
 
 
 @pytest.mark.asyncio
