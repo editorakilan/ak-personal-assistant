@@ -1,0 +1,26 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets & credentials (NEVER commit)
+.env
+credentials.json
+token.json
+
+# Personal data & SQLite databases
+data/
+*.db
+*.sqlite
+*.sqlite3
+contacts.json
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Logs & temp files
+*.log
+tmp/

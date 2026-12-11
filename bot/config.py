@@ -1,0 +1,144 @@
+"""Application configuration and secure logging setup."""
+
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from dotenv import load_dotenv
+
+VALID_MODES = ("tamil", "tanglish", "english")
+VALID_REMINDER_CATEGORIES = ("job", "work", "personal")
+VALID_RECURRENCES = ("none", "daily", "weekly", "weekdays")
+
+
+class SecretRedactingFilter(logging.Filter):
+    """Redacts configured secret tokens from all log messages and arguments."""
+
+    def __init__(self, secrets: list[str]) -> None:
+        super().__init__()
+        self._secrets = [s for s in secrets if s and len(s) >= 6]
+
+    def _redact(self, text: str) -> str:
+        for secret in self._secrets:
+            if secret in text:
+                text = text.replace(secret, "[REDACTED]")
+        return text
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = self._redact(record.msg)
+        if record.args:
+            if isinstance(record.args, tuple):
+                record.args = tuple(
+                    self._redact(a) if isinstance(a, str) else a
+                    for a in record.args
+                )
+            elif isinstance(record.args, dict):
+                record.args = {
+                    k: self._redact(v) if isinstance(v, str) else v
+                    for k, v in record.args.items()
+                }
+        return True
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Runtime settings loaded from environment variables."""
+
+    telegram_bot_token: str
+    telegram_chat_id: int
+    gemini_api_key: str
+    gemini_model: str
+    timezone_name: str
+    max_voice_seconds: int
+    default_mode: str
+    daily_usage_limit: int
+    database_path: Path
+    scheduler_db_path: Path
+    vocab_file: Path
+    contacts_file: Path
+    google_credentials_file: Path
+    google_token_file: Path
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone_name)
+
+
+def load_settings(env_path: str | Path | None = None, require_secrets: bool = True) -> Settings:
+    """Load settings from .env and environment variables."""
+    load_dotenv(dotenv_path=env_path, override=False)
+
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id_raw = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+
+    if require_secrets:
+        missing = []
+        if not token:
+            missing.append("TELEGRAM_BOT_TOKEN")
+        if not chat_id_raw:
+            missing.append("TELEGRAM_CHAT_ID")
+        if not gemini_key:
+            missing.append("GEMINI_API_KEY")
+        if missing:
+            raise ValueError(f"Missing required environment variables: {', '.join(missing)}")
+
+    try:
+        chat_id = int(chat_id_raw) if chat_id_raw else 0
+    except ValueError as exc:
+        raise ValueError("TELEGRAM_CHAT_ID must be an integer") from exc
+
+    default_mode = os.getenv("DEFAULT_TRANSCRIPTION_MODE", "tamil").strip().lower()
+    if default_mode not in VALID_MODES:
+        default_mode = "tamil"
+
+    return Settings(
+        telegram_bot_token=token,
+        telegram_chat_id=chat_id,
+        gemini_api_key=gemini_key,
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
+        timezone_name=os.getenv("TIMEZONE", "Asia/Kolkata").strip() or "Asia/Kolkata",
+        max_voice_seconds=int(os.getenv("MAX_VOICE_SECONDS", "300")),
+        default_mode=default_mode,
+        daily_usage_limit=max(1, int(os.getenv("DAILY_USAGE_LIMIT", "250"))),
+        database_path=Path(os.getenv("DATABASE_PATH", "data/assistant.db")),
+        scheduler_db_path=Path(os.getenv("SCHEDULER_DB_PATH", "data/scheduler.db")),
+        vocab_file=Path(os.getenv("VOCAB_FILE", "vocab.txt")),
+        contacts_file=Path(os.getenv("CONTACTS_FILE", "contacts.json")),
+        google_credentials_file=Path(os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")),
+        google_token_file=Path(os.getenv("GOOGLE_TOKEN_FILE", "token.json")),
+    )
+
+
+def configure_logging(secrets: list[str] | None = None, level: int = logging.INFO) -> None:
+    """Configure root logging with secret redaction and quiet HTTP client logs."""
+    logging.basicConfig(
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+        level=level,
+    )
+    # Prevent httpx/httpcore from logging Telegram API URLs containing bot tokens
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("apscheduler").setLevel(logging.INFO)
+
+    redactor = SecretRedactingFilter(secrets or [])
+    root = logging.getLogger()
+    for handler in root.handlers:
+        handler.addFilter(redactor)
+
+
+def load_vocab(vocab_path: Path) -> list[str]:
+    """Read custom vocabulary terms from vocab.txt, ignoring blanks and # comments."""
+    if not vocab_path.exists():
+        return []
+    terms: list[str] = []
+    for line in vocab_path.read_text(encoding="utf-8").splitlines():
+        cleaned = line.strip()
+        if cleaned and not cleaned.startswith("#"):
+            terms.append(cleaned)
+    return terms

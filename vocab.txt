@@ -1,0 +1,12 @@
+# Custom vocabulary for voice transcription & entity recognition.
+# Add one term or phrase per line (names, Tamil terms, technical jargon, companies).
+# Lines starting with # are ignored.
+
+Tanglish
+APScheduler
+FastAPI
+PostgreSQL
+GitHub
+Kubernetes
+Chennai
+Bengaluru
