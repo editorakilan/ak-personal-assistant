@@ -3,12 +3,14 @@
     "name": "Amma",
     "aliases": ["Mom", "அம்மா", "Amma"],
     "phone": "+919876543210",
-    "telegram_id": null
+    "telegram_id": null,
+    "email": null
   },
   {
     "name": "Karthik",
     "aliases": ["Karthik", "கார்த்திக்", "Bro"],
     "phone": "+919123456780",
-    "telegram_id": 123456789
+    "telegram_id": 123456789,
+    "email": "karthik@example.com"
   }
 ]

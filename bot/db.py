@@ -70,6 +70,16 @@ class PendingMessage:
 
 
 @dataclass
+class PendingEmail:
+    id: int
+    to_email: str
+    subject: str
+    body: str
+    status: str
+    created_at: str
+
+
+@dataclass
 class Note:
     id: int
     text: str
@@ -232,6 +242,16 @@ class Database:
             Column("status", String(32), nullable=False, default="pending"),
             Column("created_at", String(64), nullable=False),
         )
+        self.pending_emails_tbl = Table(
+            "pending_emails",
+            self.metadata,
+            Column("id", Integer, primary_key=True, autoincrement=True),
+            Column("to_email", String(320), nullable=False),
+            Column("subject", Text, nullable=False),
+            Column("body", Text, nullable=False),
+            Column("status", String(32), nullable=False, default="pending"),
+            Column("created_at", String(64), nullable=False),
+        )
         self.notes_tbl = Table(
             "notes",
             self.metadata,
@@ -363,6 +383,19 @@ class Database:
 
     def set_pending_time_edit(self, reminder_id: int | None) -> None:
         self.set_setting("pending_reminder_time_edit", str(reminder_id) if reminder_id is not None else "")
+
+    def get_pending_email_flow(self) -> dict[str, Any] | None:
+        raw = self.get_setting("pending_email_flow", "").strip()
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def set_pending_email_flow(self, flow: dict[str, Any] | None) -> None:
+        self.set_setting("pending_email_flow", json.dumps(flow, ensure_ascii=False) if flow else "")
 
     # --- Reminders ---
     def create_reminder(
@@ -625,6 +658,51 @@ class Database:
             phone=row.phone,
             text=str(row.text),
             whatsapp_link=row.whatsapp_link,
+            status=str(row.status),
+            created_at=str(row.created_at),
+        )
+
+    # --- Pending Outbound Emails ---
+    def create_pending_email(self, to_email: str, subject: str, body: str) -> PendingEmail:
+        created_at = self._now_iso()
+        with self.engine.begin() as conn:
+            res = conn.execute(
+                self.pending_emails_tbl.insert().values(
+                    to_email=to_email.strip(),
+                    subject=subject.strip(),
+                    body=body.strip(),
+                    status="pending",
+                    created_at=created_at,
+                )
+            )
+            email_id = int(res.inserted_primary_key[0])
+            row = conn.execute(
+                select(self.pending_emails_tbl).where(self.pending_emails_tbl.c.id == email_id)
+            ).fetchone()
+        return self._row_to_pending_email(row)
+
+    def get_pending_email(self, email_id: int) -> PendingEmail | None:
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                select(self.pending_emails_tbl).where(self.pending_emails_tbl.c.id == email_id)
+            ).fetchone()
+        return self._row_to_pending_email(row) if row else None
+
+    def update_pending_email_status(self, email_id: int, status: str) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(
+                update(self.pending_emails_tbl)
+                .where(self.pending_emails_tbl.c.id == email_id)
+                .values(status=status)
+            )
+
+    @staticmethod
+    def _row_to_pending_email(row: Any) -> PendingEmail:
+        return PendingEmail(
+            id=int(row.id),
+            to_email=str(row.to_email),
+            subject=str(row.subject),
+            body=str(row.body),
             status=str(row.status),
             created_at=str(row.created_at),
         )

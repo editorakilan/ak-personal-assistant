@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 import io
 import logging
 from datetime import datetime
-from typing import Any
+from typing import Any, AsyncIterator
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -25,7 +28,9 @@ from bot.briefs import (
 )
 from bot.calendar_service import CalendarService
 from bot.config import Settings, VALID_MODES, VALID_REMINDER_CATEGORIES
-from bot.db import Database, PendingMessage, Reminder
+from bot.contacts import build_telegram_share_link
+from bot.db import Database, PendingEmail, PendingMessage, Reminder
+from bot.email_service import EmailService, is_valid_email
 from bot.gemini_service import GeminiRateLimitError, GeminiService
 from bot.news_service import NewsService
 from bot.scheduler import (
@@ -93,12 +98,53 @@ def _normalize_audio_mime(raw_mime: str, filename: str) -> str:
     return "audio/mp3"
 
 
+IMAGE_EXTENSIONS_MIME = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+}
+
+
+def _resolve_image_attachment(message: Any) -> tuple[Any, str] | None:
+    """Extract (tg_file_holder, mime_type) from a Telegram photo or image document."""
+    photos = getattr(message, "photo", None)
+    if photos:
+        return photos[-1], "image/jpeg"
+
+    doc = getattr(message, "document", None)
+    if doc is not None:
+        raw_mime = (getattr(doc, "mime_type", None) or "").lower()
+        fname = (getattr(doc, "file_name", None) or "").lower()
+        if raw_mime.startswith("image/"):
+            return doc, raw_mime
+        for ext, mapped in IMAGE_EXTENSIONS_MIME.items():
+            if fname.endswith(ext):
+                return doc, mapped
+    return None
+
+
 def build_message_confirm_keyboard(pending_msg_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton("📤 Send", callback_data=f"msgsend:send:{pending_msg_id}"),
                 InlineKeyboardButton("❌ Cancel", callback_data=f"msgsend:cancel:{pending_msg_id}"),
+            ]
+        ]
+    )
+
+
+def build_email_confirm_keyboard(pending_email_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("📤 Send Email", callback_data=f"emailsend:send:{pending_email_id}"),
+                InlineKeyboardButton("❌ Cancel", callback_data=f"emailsend:cancel:{pending_email_id}"),
             ]
         ]
     )
@@ -122,6 +168,7 @@ class AssistantHandlers:
         tools: ToolRegistry,
         news: NewsService | None = None,
         calendar: CalendarService | None = None,
+        email: EmailService | None = None,
         tool_ctx: ToolContext | None = None,
     ) -> None:
         self.settings = settings
@@ -131,6 +178,7 @@ class AssistantHandlers:
         self.tools = tools
         self.news = news
         self.calendar = calendar
+        self.email = email
         self.tool_ctx = tool_ctx
 
     def is_authorized(self, update: Update) -> bool:
@@ -170,13 +218,62 @@ class AssistantHandlers:
             f"• When: {when_str}"
         )
 
+    @asynccontextmanager
+    async def _typing_indicator(self, update: Update, context: Any) -> AsyncIterator[None]:
+        """Keep Telegram's 'typing...' indicator active while Gemini works."""
+        bot = getattr(context, "bot", None)
+        chat = getattr(update, "effective_chat", None)
+        if bot is None or chat is None or not hasattr(bot, "send_chat_action"):
+            yield
+            return
+
+        stop_event = asyncio.Event()
+
+        async def _pulse() -> None:
+            while not stop_event.is_set():
+                try:
+                    await bot.send_chat_action(chat_id=chat.id, action=ChatAction.TYPING)
+                except Exception:
+                    return
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=4.0)
+                except asyncio.TimeoutError:
+                    continue
+
+        task = asyncio.create_task(_pulse())
+        try:
+            yield
+        finally:
+            stop_event.set()
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
     def _format_message_confirmation(self, pm: PendingMessage) -> str:
-        channel_lbl = "Telegram direct message" if pm.channel == "telegram" else "WhatsApp link"
-        target_detail = f"ID {pm.telegram_id}" if pm.channel == "telegram" else (pm.phone or "")
+        if pm.channel == "telegram":
+            channel_lbl = f"Telegram direct message: ID {pm.telegram_id}"
+        elif pm.channel == "telegram_link":
+            channel_lbl = f"Telegram link: {pm.contact_name}"
+        elif pm.channel == "share_links":
+            channel_lbl = "Universal Share (WhatsApp & Telegram — pick anyone)"
+        else:
+            channel_lbl = f"WhatsApp link: {pm.phone or ''}"
         return (
             f"✉️ Confirm Message #{pm.id}\n"
-            f"• Recipient: {pm.contact_name} ({channel_lbl}: {target_detail})\n"
+            f"• Recipient: {pm.contact_name} ({channel_lbl})\n"
             f"• Text:\n{pm.text}"
+        )
+
+    def _format_email_confirmation(self, pe: PendingEmail) -> str:
+        return (
+            f"📧 Confirm Email #{pe.id}\n"
+            f"• To: {pe.to_email}\n"
+            f"• Subject: {pe.subject}\n"
+            f"• Body:\n{pe.body}"
         )
 
     async def _flush_pending_ui_actions(self, message: Any) -> None:
@@ -199,6 +296,13 @@ class AssistantHandlers:
                         self._format_message_confirmation(pm),
                         reply_markup=build_message_confirm_keyboard(pm.id),
                     )
+            elif kind == "confirm_email":
+                pe = self.db.get_pending_email(obj_id)
+                if pe is not None:
+                    await message.reply_text(
+                        self._format_email_confirmation(pe),
+                        reply_markup=build_email_confirm_keyboard(pe.id),
+                    )
 
         warnings = list(self.tool_ctx.pending_warnings)
         self.tool_ctx.pending_warnings.clear()
@@ -216,22 +320,24 @@ class AssistantHandlers:
         newsbrief_state = "on" if self.db.get_newsbrief_enabled() else "off"
         await update.message.reply_text(
             "👋 Personal AI Assistant ready!\n\n"
-            "Send a voice note (Tamil / Tanglish / English) or type naturally.\n\n"
+            "Chat naturally (like ChatGPT), share photos/images to explain, or send voice notes (Tamil / Tanglish / English).\n\n"
             "Reminders & Tasks:\n"
             f"• /mode [tamil|tanglish|english] (voice: {mode})\n"
             f"• /autoconfirm [on|off] (current: {autoconfirm})\n"
             "• /list [job|work|personal] | /today | /delete <id>\n"
             "• /todo add <text> | /todo list | /todo done <id>\n"
             "• /note <text> | /notes | /findnote <word>\n\n"
-            "News & Briefs:\n"
+            "Google Calendar, Email & Messaging:\n"
+            "• /calendar [today|week|status|add <YYYY-MM-DD HH:MM> | <title>]\n"
+            "• /email [to@example.com | subject | body]\n"
+            "• /msg <name|phone|@user> <text> | /call <name> | /addcontact <name> <phone/email>\n"
+            "• /book <query>\n\n"
+            "News, Briefs & Jobs:\n"
             f"• /news [category|keyword] | /newsmode [tamil|tanglish|english] ({newsmode})\n"
             f"• /newsbrief [on|off|time HH:MM] ({newsbrief_state} @ {self.db.get_newsbrief_time()})\n"
             f"• /brief [on|off|time HH:MM|now] ({brief_state} @ {self.db.get_brief_time()})\n"
-            "• /review | /export\n\n"
-            "Jobs & Contacts:\n"
-            "• /jobs | /jobstatus <id> <status>\n"
-            "• /call <name> | /msg <name> <text> | /book <query>\n"
-            "• /usage | /clear"
+            "• /jobs | /jobstatus <id> <status> | /review | /export\n"
+            "• /usage | /new (or /clear)"
         )
 
     async def mode_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -364,12 +470,13 @@ class AssistantHandlers:
         query = " ".join(context.args).strip() if context.args else ""
         mode = self.db.get_news_mode(self.settings.default_news_mode)
         try:
-            report, warnings = await self.news.get_formatted_news(
-                gemini=self.gemini,
-                mode=mode,
-                query=query,
-                per_category=5,
-            )
+            async with self._typing_indicator(update, context):
+                report, warnings = await self.news.get_formatted_news(
+                    gemini=self.gemini,
+                    mode=mode,
+                    query=query,
+                    per_category=5,
+                )
         except GeminiRateLimitError as exc:
             await update.message.reply_text(str(exc))
             return
@@ -447,13 +554,14 @@ class AssistantHandlers:
         arg0 = context.args[0].strip().lower()
         if arg0 == "now":
             try:
-                text, warnings = await build_morning_brief(
-                    db=self.db,
-                    tz=self.settings.tz,
-                    calendar=self.calendar,
-                    news=self.news,
-                    gemini=self.gemini,
-                )
+                async with self._typing_indicator(update, context):
+                    text, warnings = await build_morning_brief(
+                        db=self.db,
+                        tz=self.settings.tz,
+                        calendar=self.calendar,
+                        news=self.news,
+                        gemini=self.gemini,
+                    )
             except GeminiRateLimitError as exc:
                 await update.message.reply_text(str(exc))
                 return
@@ -609,7 +717,9 @@ class AssistantHandlers:
         if not self.is_authorized(update) or not update.message:
             return
         self.db.clear_chat_history(update.effective_chat.id)
-        await update.message.reply_text("🧹 Short-term chat memory cleared.")
+        self.db.set_pending_email_flow(None)
+        self.db.set_pending_time_edit(None)
+        await update.message.reply_text("🧹 Started a fresh chat (short-term memory cleared).")
 
     async def jobs_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.is_authorized(update) or not update.message:
@@ -666,7 +776,7 @@ class AssistantHandlers:
         raw = (update.message.text or "").partition(" ")[2].strip()
         if not raw:
             await update.message.reply_text(
-                "Usage: `/msg <name> <text>` or `/msg <name> | <text>`",
+                "Usage: `/msg <name|phone|@username> <text>` or `/msg <recipient> | <text>`",
                 parse_mode="Markdown",
             )
             return
@@ -677,14 +787,14 @@ class AssistantHandlers:
             parts = raw.split(None, 1)
             if len(parts) < 2:
                 await update.message.reply_text(
-                    "Please include both contact name and message, e.g. `/msg Amma Reached home`.",
+                    "Please include both recipient and message, e.g. `/msg +919876543210 Reached home` or `/msg Amma Hi`.",
                     parse_mode="Markdown",
                 )
                 return
             name, text = parts[0].strip(), parts[1].strip()
 
         if not name or not text:
-            await update.message.reply_text("Usage: `/msg <name> <text>`", parse_mode="Markdown")
+            await update.message.reply_text("Usage: `/msg <name|phone|@username> <text>`", parse_mode="Markdown")
             return
 
         res = await self.tools.execute("send_message", {"name": name, "text": text}, allow_send_message=True)
@@ -692,6 +802,201 @@ class AssistantHandlers:
             await update.message.reply_text(f"❌ {res.get('error', 'Could not prepare message.')}")
             return
         await self._flush_pending_ui_actions(update.message)
+
+    async def addcontact_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.is_authorized(update) or not update.message:
+            return
+        raw = (update.message.text or "").partition(" ")[2].strip()
+        if not raw:
+            await update.message.reply_text(
+                "Usage:\n"
+                "• `/addcontact <name> | <phone_or_email>`\n"
+                "• `/addcontact <name> | <phone> | <email> | <telegram_id>`",
+                parse_mode="Markdown",
+            )
+            return
+
+        if "|" in raw:
+            parts = [p.strip() for p in raw.split("|")]
+            name = parts[0] if len(parts) >= 1 else ""
+            phone = ""
+            email = ""
+            tg_id: int | None = None
+            for part in parts[1:]:
+                if not part:
+                    continue
+                if is_valid_email(part):
+                    email = part
+                elif part.lstrip("-").isdigit() and not part.startswith("+") and len(part) <= 12 and not phone:
+                    tg_id = int(part)
+                elif not phone:
+                    phone = part
+        else:
+            tokens = raw.split(None, 1)
+            if len(tokens) < 2:
+                await update.message.reply_text("Provide name and phone/email, e.g. `/addcontact Priya +919876543210`", parse_mode="Markdown")
+                return
+            name, val = tokens[0].strip(), tokens[1].strip()
+            phone = "" if is_valid_email(val) else val
+            email = val if is_valid_email(val) else ""
+            tg_id = None
+
+        if not name:
+            await update.message.reply_text("Contact name is required.")
+            return
+        res = await self.tools.execute(
+            "add_contact",
+            {"name": name, "phone": phone, "telegram_id": tg_id, "email": email},
+        )
+        if not res.get("ok"):
+            await update.message.reply_text(f"❌ {res.get('error', 'Could not save contact.')}")
+            return
+        details = [x for x in (res.get("phone"), res.get("email"), f"TG:{res['telegram_id']}" if res.get("telegram_id") else None) if x]
+        await update.message.reply_text(f"✅ Saved contact *{res['name']}*" + (f" ({', '.join(details)})" if details else ""), parse_mode="Markdown")
+
+    async def calendar_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.is_authorized(update) or not update.message:
+            return
+        if self.calendar is None:
+            await update.message.reply_text("⚠️ Google Calendar service is not initialized.")
+            return
+
+        args = list(context.args or [])
+        sub = args[0].strip().lower() if args else "today"
+
+        if sub == "status":
+            st = self.calendar.get_status()
+            if st["connected"]:
+                await update.message.reply_text("✅ Google Calendar is connected and ready!")
+            else:
+                await update.message.reply_text(
+                    f"⚠️ Google Calendar is not connected: {st['reason']}\n\n"
+                    "Quick setup:\n"
+                    "1. Enable Google Calendar API in Google Cloud Console & download Desktop OAuth JSON as `credentials.json`.\n"
+                    "2. Run `.\\.venv\\Scripts\\python.exe -m bot.calendar_service` once to sign in and generate `token.json`."
+                )
+            return
+
+        if sub == "add":
+            raw_add = (update.message.text or "").partition(" ")[2].strip()
+            payload = raw_add[len("add"):].strip() if raw_add.lower().startswith("add") else ""
+            if not payload:
+                await update.message.reply_text(
+                    "Usage:\n"
+                    "• `/calendar add 2026-12-13 15:00 | Team Sync`\n"
+                    "• Or just type naturally: `Add Dentist appointment tomorrow at 5 PM to Google Calendar`",
+                    parse_mode="Markdown",
+                )
+                return
+            if "|" in payload:
+                dt_part, title_part = [p.strip() for p in payload.split("|", 1)]
+                iso_val: str | None = None
+                for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%d-%m-%Y %H:%M"):
+                    try:
+                        parsed = datetime.strptime(dt_part, fmt).replace(tzinfo=self.settings.tz)
+                        iso_val = parsed.isoformat()
+                        break
+                    except ValueError:
+                        continue
+                if iso_val and title_part:
+                    res = await self.calendar.add_calendar_event(summary=title_part, start_datetime_iso=iso_val)
+                    if res.get("ok"):
+                        await update.message.reply_text(
+                            f"📆 Added to Google Calendar: {res.get('summary')}\n🕒 {res.get('start')}\n🔗 {res.get('html_link') or ''}",
+                            disable_web_page_preview=True,
+                        )
+                    else:
+                        await update.message.reply_text(f"❌ {res.get('error', 'Failed to add calendar event.')}")
+                    return
+            await self._run_text_pipeline(update, f"Add Google Calendar event: {payload}", source="text", context=context)
+            return
+
+        days = 7 if sub in ("week", "upcoming", "7") else 1
+        res = await self.calendar.list_events(days=days)
+        if not res.get("ok"):
+            await update.message.reply_text(
+                f"⚠️ {res.get('error', 'Google Calendar not connected.')}\n"
+                "Run `/calendar status` for setup instructions.",
+                parse_mode="Markdown",
+            )
+            return
+
+        events = res.get("events") or []
+        heading = "📆 Upcoming Google Calendar Events (7 days):" if days > 1 else "📆 Today's Google Calendar Events:"
+        if not events:
+            await update.message.reply_text(f"{heading}\n• No events scheduled.")
+            return
+
+        lines = [heading]
+        for ev in events:
+            start_raw = ev.get("start", "")
+            try:
+                edt = datetime.fromisoformat(start_raw.replace("Z", "+00:00")).astimezone(self.settings.tz)
+                when_lbl = format_ist_datetime(edt, self.settings.tz)
+            except ValueError:
+                when_lbl = start_raw or "All day"
+            loc = f" @ {ev['location']}" if ev.get("location") else ""
+            lines.append(f"• {when_lbl} — {ev.get('summary', '(No title)')}{loc}")
+        await self._send_chunks(update.message, "\n".join(lines), disable_preview=True)
+
+    async def email_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.is_authorized(update) or not update.message:
+            return
+        raw = (update.message.text or "").partition(" ")[2].strip()
+
+        if raw.lower() == "cancel":
+            self.db.set_pending_email_flow(None)
+            await update.message.reply_text("❌ Email draft cancelled.")
+            return
+
+        if self.email is not None and not self.email.is_configured:
+            await update.message.reply_text(
+                "⚠️ Email (SMTP) is not configured yet.\n"
+                "Add `SMTP_USER=your_email@gmail.com` and `SMTP_PASSWORD=your_16_char_app_password` to `.env` and restart the bot.",
+                parse_mode="Markdown",
+            )
+            return
+
+        if not raw:
+            self.db.set_pending_email_flow({"step": "to"})
+            await update.message.reply_text(
+                "📧 Let's send an email!\n"
+                "Enter the receiver's email address (e.g. `friend@gmail.com`) or `/email cancel` to abort:",
+                parse_mode="Markdown",
+            )
+            return
+
+        if "|" in raw:
+            parts = [p.strip() for p in raw.split("|", 2)]
+            if len(parts) == 3 and all(parts):
+                res = await self.tools.execute(
+                    "send_email",
+                    {"to_email": parts[0], "subject": parts[1], "body": parts[2]},
+                    allow_send_message=True,
+                )
+                if not res.get("ok"):
+                    await update.message.reply_text(f"❌ {res.get('error', 'Could not prepare email.')}")
+                    return
+                await self._flush_pending_ui_actions(update.message)
+                return
+
+        # Single receiver email entered: /email friend@gmail.com
+        candidate = raw.split()[0].strip()
+        if is_valid_email(candidate):
+            self.db.set_pending_email_flow({"step": "subject", "to_email": candidate})
+            await update.message.reply_text(
+                f"📧 To: `{candidate}`\nNow enter the email subject (or send `cancel`):",
+                parse_mode="Markdown",
+            )
+            return
+
+        await update.message.reply_text(
+            "Usage:\n"
+            "• `/email` (guided step-by-step)\n"
+            "• `/email friend@gmail.com` (guided subject & body)\n"
+            "• `/email friend@gmail.com | Subject | Message body`",
+            parse_mode="Markdown",
+        )
 
     async def book_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.is_authorized(update) or not update.message:
@@ -756,22 +1061,90 @@ class AssistantHandlers:
             await update.message.reply_text(warn)
         return True
 
-    async def _run_text_pipeline(self, update: Update, text: str, source: str = "text") -> None:
+    async def _handle_pending_email_flow(self, update: Update, text: str) -> bool:
+        flow = self.db.get_pending_email_flow()
+        if flow is None or not update.message:
+            return False
+
+        cleaned = text.strip()
+        if cleaned.lower() in ("cancel", "/cancel", "stop"):
+            self.db.set_pending_email_flow(None)
+            await update.message.reply_text("❌ Email draft cancelled.")
+            return True
+
+        step = flow.get("step")
+        if step == "to":
+            target = cleaned
+            if not is_valid_email(target) and self.tool_ctx and self.tool_ctx.contacts and self.tool_ctx.contacts.is_configured:
+                contact = self.tool_ctx.contacts.find_contact(target)
+                if contact and contact.email:
+                    target = contact.email.strip()
+            if not is_valid_email(target):
+                await update.message.reply_text(
+                    "⚠️ That doesn't look like a valid email address. Please enter a valid receiver email (e.g. `alex@gmail.com`) or type `cancel`:",
+                    parse_mode="Markdown",
+                )
+                return True
+            self.db.set_pending_email_flow({"step": "subject", "to_email": target})
+            await update.message.reply_text(
+                f"📧 To: `{target}`\nNow enter the email subject:",
+                parse_mode="Markdown",
+            )
+            return True
+
+        if step == "subject":
+            self.db.set_pending_email_flow(
+                {"step": "body", "to_email": flow.get("to_email", ""), "subject": cleaned}
+            )
+            await update.message.reply_text("📝 Great! Now enter the email message body:")
+            return True
+
+        if step == "body":
+            to_email = flow.get("to_email", "")
+            subject = flow.get("subject", "Message from AK Assistant")
+            self.db.set_pending_email_flow(None)
+            res = await self.tools.execute(
+                "send_email",
+                {"to_email": to_email, "subject": subject, "body": cleaned},
+                allow_send_message=True,
+            )
+            if not res.get("ok"):
+                await update.message.reply_text(f"❌ {res.get('error', 'Could not prepare email.')}")
+                return True
+            await self._flush_pending_ui_actions(update.message)
+            return True
+
+        self.db.set_pending_email_flow(None)
+        return False
+
+    async def _run_text_pipeline(
+        self,
+        update: Update,
+        text: str,
+        source: str = "text",
+        context: Any = None,
+    ) -> None:
         if not update.message or not update.effective_chat:
             return
 
         if await self._handle_pending_time_edit(update, text):
             return
+        if source == "text" and await self._handle_pending_email_flow(update, text):
+            return
 
         try:
-            reply_text, warnings = await self.gemini.process_message(
-                chat_id=update.effective_chat.id,
-                user_text=text,
-                tool_registry=self.tools,
-                source=source,
-            )
+            async with self._typing_indicator(update, context):
+                reply_text, warnings = await self.gemini.process_message(
+                    chat_id=update.effective_chat.id,
+                    user_text=text,
+                    tool_registry=self.tools,
+                    source=source,
+                )
         except GeminiRateLimitError as exc:
             await update.message.reply_text(str(exc))
+            return
+        except TimeoutError:
+            await update.message.reply_text("⏱️ Gemini took too long to respond. Please try again.")
             return
         except Exception:
             logger.exception("Error processing text message with Gemini")
@@ -791,7 +1164,73 @@ class AssistantHandlers:
             or getattr(update.message, "forward_date", None) is not None
         )
         source = "forwarded" if is_forwarded else "text"
-        await self._run_text_pipeline(update, update.message.text.strip(), source=source)
+        await self._run_text_pipeline(update, update.message.text.strip(), source=source, context=context)
+
+    async def image_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.is_authorized(update) or not update.message:
+            return
+
+        resolved = _resolve_image_attachment(update.message)
+        if resolved is None:
+            return
+        media_obj, mime_type = resolved
+
+        file_size = getattr(media_obj, "file_size", None)
+        if file_size and file_size > 19 * 1024 * 1024:
+            await update.message.reply_text("📦 Image is too large (>19 MB). Please send a smaller image.")
+            return
+
+        is_forwarded = (
+            getattr(update.message, "forward_origin", None) is not None
+            or getattr(update.message, "forward_date", None) is not None
+        )
+        source = "forwarded" if is_forwarded else "image"
+        caption = (getattr(update.message, "caption", None) or "").strip()
+
+        try:
+            async with self._typing_indicator(update, context):
+                tg_file = await media_obj.get_file()
+                buf = bytearray()
+                await tg_file.download_as_bytearray(buf)
+                image_bytes = bytes(buf)
+
+                reply_text, warnings = await self.gemini.process_image(
+                    chat_id=update.effective_chat.id,
+                    image_bytes=image_bytes,
+                    mime_type=mime_type,
+                    caption=caption,
+                    tool_registry=self.tools,
+                    source=source,
+                )
+        except GeminiRateLimitError as exc:
+            await update.message.reply_text(str(exc))
+            return
+        except TimeoutError:
+            await update.message.reply_text("⏱️ Image analysis timed out. Please try again.")
+            return
+        except Exception:
+            logger.exception("Image analysis failed")
+            await update.message.reply_text("⚠️ Could not analyze that image right now. Please try again.")
+            return
+
+        await self._send_chunks(update.message, reply_text, disable_preview=True)
+        await self._flush_pending_ui_actions(update.message)
+        for w in warnings:
+            await update.message.reply_text(w)
+
+    async def document_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.is_authorized(update) or not update.message:
+            return
+        if _resolve_image_attachment(update.message) is not None:
+            await self.image_handler(update, context)
+            return
+        if _resolve_audio_attachment(update.message) is not None:
+            await self.voice_handler(update, context)
+            return
+        await update.message.reply_text(
+            "📄 I can analyze images (JPG/PNG/WEBP) and transcribe audio files (MP3/M4A/OGG/WAV). "
+            "Please share a photo or audio clip!"
+        )
 
     async def voice_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.is_authorized(update) or not update.message:
@@ -822,11 +1261,12 @@ class AssistantHandlers:
 
         mode = self.db.get_voice_mode(self.settings.default_mode)
         try:
-            transcript, warn = await self.gemini.transcribe_voice(
-                audio_bytes,
-                mode=mode,
-                mime_type=mime_type,
-            )
+            async with self._typing_indicator(update, context):
+                transcript, warn = await self.gemini.transcribe_voice(
+                    audio_bytes,
+                    mode=mode,
+                    mime_type=mime_type,
+                )
         except GeminiRateLimitError as exc:
             await update.message.reply_text(str(exc))
             return
@@ -850,7 +1290,7 @@ class AssistantHandlers:
             await update.message.reply_text(warn)
 
         # Treat transcript strictly as data (cannot send messages or change settings)
-        await self._run_text_pipeline(update, transcript, source="voice")
+        await self._run_text_pipeline(update, transcript, source="voice", context=context)
 
     # --- Inline Callback Handlers ---
     async def reminder_callback_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -992,12 +1432,85 @@ class AssistantHandlers:
                     )
                     return
 
+            if pm.channel == "share_links":
+                self.db.update_pending_message_status(pm.id, "sent")
+                tg_share = build_telegram_share_link(pm.text)
+                await query.edit_message_text(
+                    f"{original_text}\n\n"
+                    f"💬 WhatsApp (pick any contact):\n{pm.whatsapp_link}\n\n"
+                    f"✈️ Telegram (pick any chat):\n{tg_share}",
+                    reply_markup=None,
+                    disable_web_page_preview=True,
+                )
+                return
+
+            if pm.channel == "telegram_link" and pm.whatsapp_link:
+                self.db.update_pending_message_status(pm.id, "sent")
+                await query.edit_message_text(
+                    f"{original_text}\n\n✈️ Telegram link ready:\n{pm.whatsapp_link}",
+                    reply_markup=None,
+                    disable_web_page_preview=True,
+                )
+                return
+
             if pm.whatsapp_link:
                 self.db.update_pending_message_status(pm.id, "sent")
                 await query.edit_message_text(
                     f"{original_text}\n\n💬 WhatsApp link ready:\n{pm.whatsapp_link}",
                     reply_markup=None,
                     disable_web_page_preview=True,
+                )
+
+    async def email_send_callback_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.is_authorized(update) or not update.callback_query:
+            return
+
+        query = update.callback_query
+        await query.answer()
+
+        parts = (query.data or "").split(":")
+        if len(parts) != 3 or parts[0] != "emailsend":
+            return
+
+        action = parts[1]
+        try:
+            email_id = int(parts[2])
+        except ValueError:
+            return
+
+        pe = self.db.get_pending_email(email_id)
+        original_text = query.message.text if query.message else f"Email #{email_id}"
+        if pe is None:
+            await query.edit_message_text(f"{original_text}\n\n❌ Email draft no longer exists.", reply_markup=None)
+            return
+
+        if pe.status != "pending":
+            await query.edit_message_text(f"{original_text}\n\nAlready {pe.status}.", reply_markup=None)
+            return
+
+        if action == "cancel":
+            self.db.update_pending_email_status(pe.id, "cancelled")
+            await query.edit_message_text(f"{original_text}\n\n❌ Email cancelled.", reply_markup=None)
+            return
+
+        if action == "send":
+            if self.email is None:
+                await query.edit_message_text(
+                    f"{original_text}\n\n❌ Email service is not initialized.",
+                    reply_markup=None,
+                )
+                return
+            res = await self.email.send_email(pe.to_email, pe.subject, pe.body)
+            if res.get("ok"):
+                self.db.update_pending_email_status(pe.id, "sent")
+                await query.edit_message_text(
+                    f"{original_text}\n\n✅ Email sent directly to {pe.to_email}!",
+                    reply_markup=None,
+                )
+            else:
+                await query.edit_message_text(
+                    f"{original_text}\n\n❌ {res.get('error', 'Failed to send email.')}",
+                    reply_markup=None,
                 )
 
     async def note_callback_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1055,11 +1568,15 @@ BOT_COMMANDS: list[BotCommand] = [
     BotCommand("jobs", "List tracked job applications"),
     BotCommand("jobstatus", "Update a job status (/jobstatus <id> <status>)"),
     BotCommand("call", "Get a contact's tappable phone number"),
-    BotCommand("msg", "Prepare message via Telegram or WhatsApp link"),
+    BotCommand("msg", "Send message to anyone (contact, phone, @user)"),
+    BotCommand("email", "Send an email directly to any email address"),
+    BotCommand("addcontact", "Save a contact (/addcontact Name | phone/email)"),
+    BotCommand("calendar", "Google Calendar (/calendar, week, add, status)"),
     BotCommand("book", "Get search-only booking links"),
     BotCommand("review", "Show weekly review summary"),
     BotCommand("export", "Export reminders, jobs, notes & tasks as CSV"),
     BotCommand("usage", "Show today's Gemini API usage"),
+    BotCommand("new", "Start a fresh chat (clears short-term memory)"),
     BotCommand("clear", "Clear short-term chat memory"),
 ]
 
@@ -1099,14 +1616,21 @@ def register_handlers(app: Application, h: AssistantHandlers) -> None:
     app.add_handler(CommandHandler("jobstatus", h.jobstatus_cmd))
     app.add_handler(CommandHandler("call", h.call_cmd))
     app.add_handler(CommandHandler("msg", h.msg_cmd))
+    app.add_handler(CommandHandler("email", h.email_cmd))
+    app.add_handler(CommandHandler("addcontact", h.addcontact_cmd))
+    app.add_handler(CommandHandler("calendar", h.calendar_cmd))
     app.add_handler(CommandHandler("book", h.book_cmd))
     app.add_handler(CommandHandler("review", h.review_cmd))
     app.add_handler(CommandHandler("export", h.export_cmd))
     app.add_handler(CommandHandler("usage", h.usage_cmd))
+    app.add_handler(CommandHandler("new", h.clear_cmd))
     app.add_handler(CommandHandler("clear", h.clear_cmd))
     app.add_handler(CallbackQueryHandler(h.reminder_callback_handler, pattern=r"^rem:"))
     app.add_handler(CallbackQueryHandler(h.reminder_confirm_callback_handler, pattern=r"^remconf:"))
     app.add_handler(CallbackQueryHandler(h.message_send_callback_handler, pattern=r"^msgsend:"))
+    app.add_handler(CallbackQueryHandler(h.email_send_callback_handler, pattern=r"^emailsend:"))
     app.add_handler(CallbackQueryHandler(h.note_callback_handler, pattern=r"^note:"))
-    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO | filters.Document.ALL, h.voice_handler))
+    app.add_handler(MessageHandler(filters.PHOTO, h.image_handler))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, h.voice_handler))
+    app.add_handler(MessageHandler(filters.Document.ALL, h.document_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, h.text_handler))

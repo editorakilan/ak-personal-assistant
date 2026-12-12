@@ -73,6 +73,13 @@ class Settings:
     use_search_grounding: bool = False
     default_news_mode: str = "tamil"
     gemini_transcribe_model: str = "gemini-3.5-flash"
+    gemini_timeout_seconds: float = 35.0
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = ""
+    smtp_from_name: str = "AK Assistant"
 
     @property
     def tz(self) -> ZoneInfo:
@@ -144,6 +151,13 @@ def load_settings(env_path: str | Path | None = None, require_secrets: bool = Tr
         gemini_transcribe_model=(
             os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
         ),
+        gemini_timeout_seconds=max(5.0, float(os.getenv("GEMINI_TIMEOUT_SECONDS", "35"))),
+        smtp_host=os.getenv("SMTP_HOST", "smtp.gmail.com").strip() or "smtp.gmail.com",
+        smtp_port=int(os.getenv("SMTP_PORT", "587").strip() or "587"),
+        smtp_user=os.getenv("SMTP_USER", "").strip(),
+        smtp_password=os.getenv("SMTP_PASSWORD", "").strip(),
+        smtp_from_email=os.getenv("SMTP_FROM_EMAIL", "").strip(),
+        smtp_from_name=os.getenv("SMTP_FROM_NAME", "AK Assistant").strip() or "AK Assistant",
     )
 
 
@@ -166,13 +180,22 @@ def configure_logging(secrets: list[str] | None = None, level: int = logging.INF
         handler.addFilter(redactor)
 
 
+_VOCAB_CACHE: dict[str, tuple[int, int, list[str]]] = {}
+
+
 def load_vocab(vocab_path: Path) -> list[str]:
-    """Read custom vocabulary terms from vocab.txt, ignoring blanks and # comments."""
+    """Read custom vocabulary terms from vocab.txt, cached by mtime and size."""
     if not vocab_path.exists():
         return []
+    stat = vocab_path.stat()
+    key = str(vocab_path.resolve())
+    cached = _VOCAB_CACHE.get(key)
+    if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+        return cached[2]
     terms: list[str] = []
     for line in vocab_path.read_text(encoding="utf-8").splitlines():
         cleaned = line.strip()
         if cleaned and not cleaned.startswith("#"):
             terms.append(cleaned)
+    _VOCAB_CACHE[key] = (stat.st_mtime_ns, stat.st_size, terms)
     return terms

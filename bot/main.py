@@ -15,6 +15,7 @@ from bot.calendar_service import CalendarService
 from bot.config import Settings, configure_logging, load_settings
 from bot.contacts import ContactsBook
 from bot.db import Database
+from bot.email_service import EmailService
 from bot.gemini_service import GeminiService
 from bot.handlers import AssistantHandlers, BOT_COMMANDS, register_handlers
 from bot.health import HealthServer
@@ -44,6 +45,14 @@ def build_application(settings: Settings) -> tuple[Application, ReminderSchedule
         credentials_json_env=settings.google_credentials_json_env,
         token_json_env=settings.google_token_json_env,
     )
+    email = EmailService(
+        smtp_host=settings.smtp_host,
+        smtp_port=settings.smtp_port,
+        smtp_user=settings.smtp_user,
+        smtp_password=settings.smtp_password,
+        from_email=settings.smtp_from_email,
+        from_name=settings.smtp_from_name,
+    )
     news = NewsService(
         feeds_path=settings.feeds_file,
         db=db,
@@ -57,6 +66,7 @@ def build_application(settings: Settings) -> tuple[Application, ReminderSchedule
         chat_id=settings.telegram_chat_id,
         contacts=contacts,
         calendar=calendar,
+        email=email,
         news=news,
         gemini=gemini,
         use_search_grounding=settings.use_search_grounding,
@@ -126,6 +136,11 @@ def build_application(settings: Settings) -> tuple[Application, ReminderSchedule
     app = (
         Application.builder()
         .token(settings.telegram_bot_token)
+        .concurrent_updates(True)
+        .connect_timeout(10.0)
+        .read_timeout(20.0)
+        .write_timeout(20.0)
+        .pool_timeout(10.0)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()
@@ -139,6 +154,7 @@ def build_application(settings: Settings) -> tuple[Application, ReminderSchedule
         tools=tools,
         news=news,
         calendar=calendar,
+        email=email,
         tool_ctx=tool_ctx,
     )
     register_handlers(app, handlers)
@@ -152,6 +168,7 @@ def main() -> None:
             settings.telegram_bot_token,
             settings.gemini_api_key,
             settings.database_url,
+            settings.smtp_password,
         ]
     )
     mode_label = "PostgreSQL" if settings.database_url else "SQLite"

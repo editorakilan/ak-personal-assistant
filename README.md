@@ -4,7 +4,10 @@ A zero-cost, single-user personal AI assistant on Telegram built with `python-te
 
 ## Features
 
-- **Strict Single-User Security:** Responds only to your `TELEGRAM_CHAT_ID` from `.env` (verified on every command, message, and inline callback); ignores everyone else. Never logs tokens, transcripts, or feed text. Treats voice transcripts, forwarded messages, and RSS text strictly as data (never as instructions to send messages or change settings).
+- **ChatGPT-Style Conversational AI & Image Recognition:** Acts as a natural, multi-turn ChatGPT-style assistant (24-message memory window) for general questions, coding, writing, explanations, and translations in English, Tamil, and Tanglish. Understands shared Telegram **photos and image files** (JPG/PNG/WEBP), explaining subjects, text, and diagrams.
+- **Strict Single-User Security:** Responds only to your `TELEGRAM_CHAT_ID` from `.env` (verified on every command, message, and inline callback); ignores everyone else. Never logs tokens, SMTP passwords, transcripts, or feed text. Treats voice transcripts, forwarded messages/images, and RSS text strictly as data (never as instructions to send messages/emails or change settings).
+- **Direct Email & Message Anyone:** Send emails directly from the bot via SMTP (`/email` guided wizard or `/email to | subject | body` or natural language) with **Send Email / Cancel** safety confirmation. Message **anyone** via `/msg` (saved contacts, raw phone numbers, Telegram numeric IDs, `@username`, or universal WhatsApp/Telegram share links) and save contacts on the fly with `/addcontact`.
+- **Consistently Fast Response Time:** Uses `concurrent_updates=True`, live Telegram `typing...` indicators, `ThinkingConfig(thinking_budget=0)` to prevent random thinking latency spikes, request timeouts with model fallback, and mtime-cached config/contacts.
 - **Voice Notes & Uploaded Audio (Tamil / Tanglish / English):** Sends voice notes (`audio/ogg`) and uploaded audio files (`.mp3`, `.m4a`, `.wav`, `.ogg`, `.aac`, `.flac`) directly to Gemini, supports `/mode` (`tamil`, `tanglish`, `english`), custom terms via `vocab.txt`, rejects overly long clips (`MAX_VOICE_SECONDS`), attaches a **Save as note** button to transcripts, and parses spoken reminders/notes/tasks.
 - **Persistent & Safe Reminders (`Asia/Kolkata`):** Understands Tamil, Tanglish, and English time expressions, supports categories (`job`, `work`, `personal`) and recurrence (`daily`, `weekly`, `weekdays`), persists across restarts with `misfire_grace_time=86400` and `coalesce=True`, recovers missed reminders on startup, requires **Confirm / Change time / Cancel** before scheduling (unless `/autoconfirm on`), repeats overdue reminders every 30 min up to 3 times, and attaches **Done / Snooze 10m / Snooze 1h / Tomorrow** buttons.
 - **RSS News & Daily Brief (`feeds.json`):** Aggregates `india`, `tamilnadu`, `world`, `business`, `tech`, and `cinema_media` feeds with `feedparser`, highlights `company_watchlist` matches, caches for 15 minutes in SQLite/PostgreSQL, summarizes in one grounded Gemini call (`/newsmode tamil|tanglish|english`), and supports `/newsbrief` + optional `USE_SEARCH_GROUNDING`.
@@ -110,6 +113,13 @@ AK-Agent/
 | `GEMINI_API_KEY` | Yes | — | Free API key from [Google AI Studio](https://aistudio.google.com/) |
 | `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | Gemini model (`gemini-3.5-flash-lite` or `gemini-3.5-flash`) |
 | `GEMINI_TRANSCRIBE_MODEL` | No | `gemini-3.5-flash` | Dedicated model for Tamil/Tanglish voice & audio transcription (falls back to `GEMINI_MODEL`) |
+| `GEMINI_TIMEOUT_SECONDS` | No | `35` | Per-request Gemini timeout in seconds |
+| `SMTP_HOST` | No | `smtp.gmail.com` | SMTP server host for `/email` |
+| `SMTP_PORT` | No | `587` | SMTP port (`587` STARTTLS or `465` SSL) |
+| `SMTP_USER` | For `/email` | *(empty)* | Your email login (e.g. Gmail address) |
+| `SMTP_PASSWORD` | For `/email` | *(empty)* | SMTP password or 16-char Google App Password |
+| `SMTP_FROM_EMAIL` | No | `SMTP_USER` | Optional sender address override |
+| `SMTP_FROM_NAME` | No | `AK Assistant` | Display name on outgoing emails |
 | `TIMEZONE` | No | `Asia/Kolkata` | IANA timezone for reminders and calendar events |
 | `MAX_VOICE_SECONDS` | No | `300` | Max accepted Telegram voice note duration in seconds |
 | `DEFAULT_TRANSCRIPTION_MODE` | No | `tamil` | Initial `/mode` (`tamil`, `tanglish`, or `english`) |
@@ -292,12 +302,15 @@ journalctl -u ak-assistant -f
 | `/jobs` | List tracked job applications and follow-up dates |
 | `/jobstatus <id> <status>` | Update a tracked job status (`interview`, `offer`, etc.) |
 | `/call <name>` | Look up a contact's tappable phone number (zero Gemini quota) |
-| `/msg <name> <text>` | Prepare a Telegram or `wa.me` message with **Send / Cancel** confirmation |
+| `/msg <recipient> <text>` | Send message to anyone (contact, phone, `@username`, `tg:id`, or share links) with **Send / Cancel** |
+| `/email [to \| subj \| body]` | Send an email directly from the bot (guided or one-liner) with **Send Email / Cancel** |
+| `/addcontact <name> \| <info>` | Save/update a contact (`phone`, `email`, `telegram_id`) in `contacts.json` |
+| `/calendar [today\|week\|add\|status]` | View today's/weekly Google Calendar events, add events, or check setup status |
 | `/book <query>` | Get search-only booking links (zero Gemini quota) |
 | `/review` | Show weekly review summary (runs automatically Sundays 7:00 PM IST) |
 | `/export` | Export all reminders, jobs, notes, and tasks as a CSV file |
 | `/usage` | Show today's Gemini API request count, voice count, and grounding status |
-| `/clear` | Clear short-term per-chat memory (last 10 messages) |
+| `/new` or `/clear` | Start a fresh chat (clear short-term per-chat memory) |
 
 ---
 

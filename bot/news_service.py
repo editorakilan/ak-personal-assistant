@@ -155,7 +155,7 @@ class NewsService:
             return items[:limit]
 
         headers = {"User-Agent": "Mozilla/5.0 (compatible; AK-Agent-NewsBot/1.0)"}
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True, headers=headers) as client:
             xml_results = await asyncio.gather(
                 *(self._fetch_feed_xml(client, url) for url in urls),
                 return_exceptions=False,

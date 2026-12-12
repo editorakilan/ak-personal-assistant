@@ -11,8 +11,17 @@ from zoneinfo import ZoneInfo
 from google.genai import types
 
 from bot.calendar_service import CalendarService, build_booking_links
-from bot.contacts import ContactsBook, build_whatsapp_link, format_tappable_phone
+from bot.contacts import (
+    ContactsBook,
+    build_telegram_share_link,
+    build_telegram_username_link,
+    build_whatsapp_link,
+    build_whatsapp_share_link,
+    format_tappable_phone,
+    is_phone_input,
+)
 from bot.db import Database
+from bot.email_service import EmailService, is_valid_email
 from bot.news_service import NewsService
 from bot.scheduler import ReminderScheduler, format_ist_datetime
 
@@ -28,6 +37,7 @@ class ToolContext:
     bot: Any = None
     contacts: ContactsBook | None = None
     calendar: CalendarService | None = None
+    email: EmailService | None = None
     news: NewsService | None = None
     gemini: Any = None
     use_search_grounding: bool = False
@@ -61,10 +71,11 @@ class ToolRegistry:
         return list(self._handlers.keys())
 
     def get_gemini_tools(self, allow_send_message: bool = True) -> list[types.Tool]:
+        blocked = {"send_message", "send_email"} if not allow_send_message else set()
         decls = [
             decl
             for name, decl in self._declarations.items()
-            if allow_send_message or name != "send_message"
+            if name not in blocked
         ]
         if not decls:
             return []
@@ -76,10 +87,10 @@ class ToolRegistry:
         args: dict[str, Any],
         allow_send_message: bool = True,
     ) -> dict[str, Any]:
-        if name == "send_message" and not allow_send_message:
+        if name in ("send_message", "send_email") and not allow_send_message:
             return {
                 "ok": False,
-                "error": "Blocked by security policy: voice transcripts and forwarded messages cannot trigger send_message.",
+                "error": f"Blocked by security policy: voice transcripts and forwarded messages cannot trigger {name}.",
             }
         handler = self._handlers.get(name)
         if handler is None:
@@ -184,25 +195,83 @@ class ToolRegistry:
             declaration=types.FunctionDeclaration(
                 name="send_message",
                 description=(
-                    "Prepare a message to a contact (shows Send / Cancel confirmation buttons before sending "
-                    "on Telegram or generating a WhatsApp wa.me link)."
+                    "Prepare a message to anyone: a saved contact, a phone number (e.g. +919876543210), "
+                    "a Telegram numeric user/chat ID, a Telegram @username, or any recipient name "
+                    "(shows Send / Cancel confirmation buttons before sending or sharing links)."
                 ),
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={
                         "name": types.Schema(
                             type=types.Type.STRING,
-                            description="Contact name or alias in Tamil or English.",
+                            description=(
+                                "Recipient name/alias, phone number (+91...), Telegram numeric ID, "
+                                "or @username."
+                            ),
                         ),
                         "text": types.Schema(
                             type=types.Type.STRING,
                             description="Message text to send.",
+                        ),
+                        "channel": types.Schema(
+                            type=types.Type.STRING,
+                            description="Optional preferred channel: 'auto', 'telegram', or 'whatsapp'.",
+                            enum=["auto", "telegram", "whatsapp"],
                         ),
                     },
                     required=["name", "text"],
                 ),
             ),
             handler=self._send_message,
+        )
+
+        self.register(
+            name="send_email",
+            declaration=types.FunctionDeclaration(
+                name="send_email",
+                description=(
+                    "Prepare an email to send directly from the bot to any receiver email address "
+                    "(or saved contact with an email). Shows Send Email / Cancel confirmation buttons."
+                ),
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "to_email": types.Schema(
+                            type=types.Type.STRING,
+                            description="Receiver email address (e.g. 'alex@example.com') or contact name with saved email.",
+                        ),
+                        "subject": types.Schema(
+                            type=types.Type.STRING,
+                            description="Email subject line.",
+                        ),
+                        "body": types.Schema(
+                            type=types.Type.STRING,
+                            description="Full email message body.",
+                        ),
+                    },
+                    required=["to_email", "subject", "body"],
+                ),
+            ),
+            handler=self._send_email,
+        )
+
+        self.register(
+            name="add_contact",
+            declaration=types.FunctionDeclaration(
+                name="add_contact",
+                description="Save or update a person in contacts.json with phone, Telegram ID, email, or aliases.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "name": types.Schema(type=types.Type.STRING, description="Contact's display name."),
+                        "phone": types.Schema(type=types.Type.STRING, description="Optional phone number with country code."),
+                        "telegram_id": types.Schema(type=types.Type.INTEGER, description="Optional numeric Telegram user ID."),
+                        "email": types.Schema(type=types.Type.STRING, description="Optional email address."),
+                    },
+                    required=["name"],
+                ),
+            ),
+            handler=self._add_contact,
         )
 
         self.register(
@@ -229,6 +298,44 @@ class ToolRegistry:
                 ),
             ),
             handler=self._add_calendar_event,
+        )
+
+        self.register(
+            name="list_calendar_events",
+            declaration=types.FunctionDeclaration(
+                name="list_calendar_events",
+                description="List events from Google Calendar for today, a specific date, or the next N days (1-30).",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "days": types.Schema(
+                            type=types.Type.INTEGER,
+                            description="Number of days to list starting from start_date_iso or today (default 1).",
+                        ),
+                        "start_date_iso": types.Schema(
+                            type=types.Type.STRING,
+                            description="Optional start date in ISO-8601 format (e.g. '2026-12-13T00:00:00+05:30').",
+                        ),
+                    },
+                ),
+            ),
+            handler=self._list_calendar_events,
+        )
+
+        self.register(
+            name="delete_calendar_event",
+            declaration=types.FunctionDeclaration(
+                name="delete_calendar_event",
+                description="Delete an event from Google Calendar by its event_id.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "event_id": types.Schema(type=types.Type.STRING, description="Google Calendar event ID."),
+                    },
+                    required=["event_id"],
+                ),
+            ),
+            handler=self._delete_calendar_event,
         )
 
         self.register(
@@ -432,51 +539,180 @@ class ToolRegistry:
             "display": f"📞 {contact.name}\n{tappable}",
         }
 
-    async def _send_message(self, name: str, text: str) -> dict[str, Any]:
-        if self.ctx.contacts is None:
-            return {"ok": False, "error": "Contacts module is not initialized."}
-        if not self.ctx.contacts.is_configured:
-            return {
-                "ok": False,
-                "error": (
-                    f"{self.ctx.contacts.contacts_path.name} not found (and CONTACTS_JSON is not set). "
-                    "Copy contacts.example.json to contacts.json first."
-                ),
-            }
-        contact = self.ctx.contacts.find_contact(name)
-        if contact is None:
-            return {"ok": False, "error": f"No contact found matching '{name}'."}
-
-        clean_text = text.strip()
+    async def _send_message(self, name: str, text: str, channel: str = "auto") -> dict[str, Any]:
+        target_raw = (name or "").strip()
+        clean_text = (text or "").strip()
+        if not target_raw:
+            return {"ok": False, "error": "Recipient cannot be empty."}
         if not clean_text:
             return {"ok": False, "error": "Message text cannot be empty."}
 
-        if contact.telegram_id is not None:
-            channel = "telegram"
-            wa_link = build_whatsapp_link(contact.phone, clean_text) if contact.phone else None
-        elif contact.phone:
-            channel = "whatsapp_link"
-            wa_link = build_whatsapp_link(contact.phone, clean_text)
+        preferred = (channel or "auto").strip().lower()
+
+        # 1. If recipient is an email address, prepare an email draft directly
+        if is_valid_email(target_raw):
+            return await self._send_email(
+                to_email=target_raw,
+                subject="Message from AK Assistant",
+                body=clean_text,
+            )
+
+        # 2. Check saved contacts first
+        contact = None
+        if self.ctx.contacts is not None and self.ctx.contacts.is_configured:
+            contact = self.ctx.contacts.find_contact(target_raw)
+
+        if contact is not None:
+            recipient_name = contact.name
+            tg_id = contact.telegram_id
+            phone = contact.phone
+            if preferred == "whatsapp" and phone:
+                resolved_channel = "whatsapp_link"
+                wa_link = build_whatsapp_link(phone, clean_text)
+            elif tg_id is not None:
+                resolved_channel = "telegram"
+                wa_link = build_whatsapp_link(phone, clean_text) if phone else None
+            elif phone:
+                resolved_channel = "whatsapp_link"
+                wa_link = build_whatsapp_link(phone, clean_text)
+            elif contact.email:
+                return await self._send_email(
+                    to_email=contact.email,
+                    subject="Message from AK Assistant",
+                    body=clean_text,
+                )
+            else:
+                resolved_channel = "share_links"
+                wa_link = build_whatsapp_share_link(clean_text)
+                tg_id = None
+        # 3. Direct Telegram ID (e.g. 'tg:123456' or explicit telegram channel with numeric ID)
+        elif target_raw.lower().startswith("tg:") and target_raw[3:].strip().lstrip("-").isdigit():
+            tg_id = int(target_raw[3:].strip())
+            recipient_name = f"Telegram User {tg_id}"
+            phone = None
+            resolved_channel = "telegram"
+            wa_link = None
+        elif (
+            preferred == "telegram" and target_raw.lstrip("-").isdigit()
+        ) or (target_raw.startswith("-100") and target_raw[1:].isdigit()):
+            tg_id = int(target_raw)
+            recipient_name = f"Telegram Chat {tg_id}"
+            phone = None
+            resolved_channel = "telegram"
+            wa_link = None
+        # 4. Direct @username on Telegram
+        elif target_raw.startswith("@") and len(target_raw) > 2:
+            recipient_name = target_raw
+            tg_id = None
+            phone = None
+            resolved_channel = "telegram_link"
+            wa_link = build_telegram_username_link(target_raw, clean_text)
+        # 5. Direct phone number (e.g. +919876543210 or 9876543210)
+        elif is_phone_input(target_raw):
+            recipient_name = format_tappable_phone(target_raw)
+            tg_id = None
+            phone = recipient_name
+            resolved_channel = "whatsapp_link"
+            wa_link = build_whatsapp_link(phone, clean_text)
+        # 6. Anyone else by name -> generate universal WhatsApp + Telegram share links
         else:
-            return {"ok": False, "error": f"Contact '{contact.name}' has neither telegram_id nor phone."}
+            recipient_name = target_raw
+            tg_id = None
+            phone = None
+            resolved_channel = "share_links"
+            wa_link = build_whatsapp_share_link(clean_text)
 
         pending = self.ctx.db.create_pending_message(
-            contact_name=contact.name,
-            channel=channel,
+            contact_name=recipient_name,
+            channel=resolved_channel,
             text=clean_text,
-            telegram_id=contact.telegram_id,
-            phone=contact.phone,
+            telegram_id=tg_id,
+            phone=phone,
             whatsapp_link=wa_link,
         )
         self.ctx.pending_ui_actions.append(("confirm_send", pending.id))
-        return {
+        res: dict[str, Any] = {
             "ok": True,
             "awaiting_confirmation": True,
             "pending_message_id": pending.id,
-            "recipient": contact.name,
-            "channel": channel,
+            "recipient": recipient_name,
+            "channel": resolved_channel,
             "text": clean_text,
             "note": "Do NOT claim the message was sent yet; Send / Cancel buttons will be shown.",
+        }
+        if resolved_channel == "share_links":
+            res["telegram_share_link"] = build_telegram_share_link(clean_text)
+            res["whatsapp_share_link"] = wa_link
+            res["hint"] = (
+                "Recipient is not in contacts; universal WhatsApp and Telegram share-picker links "
+                "were prepared so the user can send to anyone."
+            )
+        return res
+
+    async def _send_email(self, to_email: str, subject: str, body: str) -> dict[str, Any]:
+        target = (to_email or "").strip()
+        if not is_valid_email(target) and self.ctx.contacts is not None and self.ctx.contacts.is_configured:
+            contact = self.ctx.contacts.find_contact(target)
+            if contact is not None and contact.email:
+                target = contact.email.strip()
+
+        if not is_valid_email(target):
+            return {
+                "ok": False,
+                "error": f"Please provide a valid receiver email address (got '{to_email}').",
+            }
+
+        clean_subject = (subject or "").strip() or "Message from AK Assistant"
+        clean_body = (body or "").strip()
+        if not clean_body:
+            return {"ok": False, "error": "Email body cannot be empty."}
+
+        if self.ctx.email is not None and not self.ctx.email.is_configured:
+            return {
+                "ok": False,
+                "error": (
+                    "Email (SMTP) is not configured yet. Set SMTP_USER and SMTP_PASSWORD "
+                    "(e.g. Gmail + 16-char Google App Password) in .env first."
+                ),
+            }
+
+        pending = self.ctx.db.create_pending_email(
+            to_email=target,
+            subject=clean_subject,
+            body=clean_body,
+        )
+        self.ctx.pending_ui_actions.append(("confirm_email", pending.id))
+        return {
+            "ok": True,
+            "awaiting_confirmation": True,
+            "pending_email_id": pending.id,
+            "to_email": target,
+            "subject": clean_subject,
+            "body": clean_body,
+            "note": "Do NOT claim the email was sent yet; Send Email / Cancel buttons will be shown.",
+        }
+
+    def _add_contact(
+        self,
+        name: str,
+        phone: str = "",
+        telegram_id: int | None = None,
+        email: str = "",
+    ) -> dict[str, Any]:
+        if self.ctx.contacts is None:
+            return {"ok": False, "error": "Contacts module is not initialized."}
+        saved = self.ctx.contacts.save_contact(
+            name=name,
+            phone=phone or None,
+            telegram_id=telegram_id,
+            email=email or None,
+        )
+        return {
+            "ok": True,
+            "name": saved.name,
+            "phone": saved.phone,
+            "telegram_id": saved.telegram_id,
+            "email": saved.email,
         }
 
     async def _add_calendar_event(
@@ -496,6 +732,20 @@ class ToolRegistry:
             description=description,
             location=location,
         )
+
+    async def _list_calendar_events(
+        self,
+        days: int = 1,
+        start_date_iso: str | None = None,
+    ) -> dict[str, Any]:
+        if self.ctx.calendar is None:
+            return {"ok": False, "error": "Calendar service is not initialized."}
+        return await self.ctx.calendar.list_events(days=days, start_date_iso=start_date_iso)
+
+    async def _delete_calendar_event(self, event_id: str) -> dict[str, Any]:
+        if self.ctx.calendar is None:
+            return {"ok": False, "error": "Calendar service is not initialized."}
+        return await self.ctx.calendar.delete_event(event_id=event_id)
 
     def _booking_links(self, query: str) -> dict[str, Any]:
         return build_booking_links(query)

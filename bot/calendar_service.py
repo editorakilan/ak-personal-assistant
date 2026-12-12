@@ -146,31 +146,62 @@ class CalendarService:
         description: str = "",
         location: str = "",
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            self._create_event_sync,
-            summary,
-            start_datetime_iso,
-            end_datetime_iso,
-            description,
-            location,
-        )
+        return await asyncio.to_thread(self._create_event_sync, summary, start_datetime_iso, end_datetime_iso, description, location)
 
-    def _list_today_events_sync(self) -> dict[str, Any]:
+    def get_status(self) -> dict[str, Any]:
+        """Return whether Google Calendar credentials and OAuth token are present/valid."""
+        has_creds_source = (
+            self.credentials_file.exists()
+            or self.token_file.exists()
+            or bool(self.credentials_json_env)
+            or bool(self.token_json_env)
+        )
+        if not has_creds_source:
+            return {
+                "configured": False,
+                "connected": False,
+                "reason": f"{self.credentials_file.name} and {self.token_file.name} not found.",
+            }
+        try:
+            creds = self._load_credentials()
+        except Exception as exc:
+            return {
+                "configured": True,
+                "connected": False,
+                "reason": f"Failed to load Google Calendar token: {exc}",
+            }
+        if creds is None:
+            return {
+                "configured": True,
+                "connected": False,
+                "reason": f"Token ({self.token_file.name}) missing or expired without refresh token.",
+            }
+        return {"configured": True, "connected": True, "reason": "Google Calendar is connected."}
+
+    def _list_events_sync(self, days: int = 1, start_date_iso: str | None = None) -> dict[str, Any]:
         creds = self._load_credentials()
         if creds is None:
             return {"ok": False, "events": [], "error": "Google Calendar not connected."}
 
-        now = datetime.now(self.tz)
-        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        day_end = day_start + timedelta(days=1)
+        safe_days = max(1, min(30, int(days)))
+        if start_date_iso:
+            try:
+                base_dt = self._parse_iso(start_date_iso)
+            except Exception:
+                base_dt = datetime.now(self.tz)
+        else:
+            base_dt = datetime.now(self.tz)
+
+        window_start = base_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        window_end = window_start + timedelta(days=safe_days)
 
         service = build("calendar", "v3", credentials=creds, cache_discovery=False)
         resp = (
             service.events()
             .list(
                 calendarId="primary",
-                timeMin=day_start.isoformat(),
-                timeMax=day_end.isoformat(),
+                timeMin=window_start.isoformat(),
+                timeMax=window_end.isoformat(),
                 singleEvents=True,
                 orderBy="startTime",
             )
@@ -179,11 +210,41 @@ class CalendarService:
         events = []
         for item in resp.get("items", []):
             start_raw = item.get("start", {}).get("dateTime") or item.get("start", {}).get("date") or ""
-            events.append({"summary": item.get("summary", "(No title)"), "start": start_raw})
-        return {"ok": True, "events": events}
+            end_raw = item.get("end", {}).get("dateTime") or item.get("end", {}).get("date") or ""
+            events.append(
+                {
+                    "event_id": item.get("id", ""),
+                    "summary": item.get("summary", "(No title)"),
+                    "start": start_raw,
+                    "end": end_raw,
+                    "location": item.get("location", ""),
+                    "html_link": item.get("htmlLink", ""),
+                }
+            )
+        return {"ok": True, "events": events, "days": safe_days}
+
+    async def list_events(self, days: int = 1, start_date_iso: str | None = None) -> dict[str, Any]:
+        return await asyncio.to_thread(self._list_events_sync, days, start_date_iso)
+
+    def _list_today_events_sync(self) -> dict[str, Any]:
+        return self._list_events_sync(days=1)
 
     async def list_today_events(self) -> dict[str, Any]:
         return await asyncio.to_thread(self._list_today_events_sync)
+
+    def _delete_event_sync(self, event_id: str) -> dict[str, Any]:
+        creds = self._load_credentials()
+        if creds is None:
+            return {"ok": False, "error": "Google Calendar not connected."}
+        clean_id = (event_id or "").strip()
+        if not clean_id:
+            return {"ok": False, "error": "event_id is required."}
+        service = build("calendar", "v3", credentials=creds, cache_discovery=False)
+        service.events().delete(calendarId="primary", eventId=clean_id).execute()
+        return {"ok": True, "deleted_event_id": clean_id}
+
+    async def delete_event(self, event_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._delete_event_sync, event_id)
 
 
 def build_booking_links(query: str) -> dict[str, Any]:
