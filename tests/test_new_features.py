@@ -362,7 +362,7 @@ async def test_speed_thinking_budget_timeout_fallback_and_chatgpt_persona(tmp_pa
     scheduler = ReminderScheduler(settings.scheduler_db_path, db=db, tz=settings.tz)
     tools = ToolRegistry(ToolContext(db=db, scheduler=scheduler, tz=settings.tz, chat_id=settings.telegram_chat_id))
 
-    # Verify ChatGPT persona, expanded memory limit, and thinking_budget=0 config
+    # Verify ChatGPT persona, expanded memory limit, and thinking_budget=0 config for gemini-2.5
     fake_client = FakeGeminiClient([SimpleNamespace(text="Sure! Here is a detailed explanation.", function_calls=[])])
     gemini = GeminiService(settings=settings, db=db, client=fake_client)
     reply, _ = await gemini.process_message(
@@ -375,6 +375,24 @@ async def test_speed_thinking_budget_timeout_fallback_and_chatgpt_persona(tmp_pa
     assert "ChatGPT-like" in call_cfg.system_instruction
     assert call_cfg.thinking_config.thinking_budget == 0
     assert CHAT_MEMORY_LIMIT == 24
+
+    # Verify Gemini 3.x uses thinking_level=MINIMAL and 400 INVALID_ARGUMENT retries cleanly without thinking_config
+    g3_settings = make_settings(tmp_path, gemini_model="gemini-3.5-flash-lite")
+    g3_client = FakeGeminiClient(
+        [
+            RuntimeError("400 INVALID_ARGUMENT"),
+            SimpleNamespace(text="Recovered without thinking_config!", function_calls=[]),
+        ]
+    )
+    g3_gemini = GeminiService(settings=g3_settings, db=db, client=g3_client)
+    g3_reply, _ = await g3_gemini.process_message(
+        chat_id=g3_settings.telegram_chat_id,
+        user_text="Hi",
+        tool_registry=tools,
+    )
+    assert g3_reply == "Recovered without thinking_config!"
+    assert g3_client.calls[0]["config"].thinking_config is not None
+    assert g3_client.calls[1]["config"].thinking_config is None
 
     # Verify timeout triggers fallback to gemini_transcribe_model
     class SlowThenFastClient:

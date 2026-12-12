@@ -109,10 +109,15 @@ class GeminiService:
             )
         self._disable_thinking_config = False
 
-    def _fast_config(self, **kwargs: Any) -> types.GenerateContentConfig:
-        """Build GenerateContentConfig with thinking disabled for consistently low latency."""
-        if not self._disable_thinking_config and hasattr(types, "ThinkingConfig"):
-            kwargs.setdefault("thinking_config", types.ThinkingConfig(thinking_budget=0))
+    def _fast_config(self, model: str = "", **kwargs: Any) -> types.GenerateContentConfig:
+        """Build GenerateContentConfig with minimal/zero thinking for consistently low latency."""
+        if not self._disable_thinking_config and hasattr(types, "ThinkingConfig") and "thinking_config" not in kwargs:
+            m = (model or self.settings.gemini_model or "").lower()
+            fields = getattr(types.ThinkingConfig, "model_fields", {})
+            if "gemini-3" in m and "thinking_level" in fields:
+                kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="MINIMAL")
+            elif "gemini-2.5" in m and "thinking_budget" in fields:
+                kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
         return types.GenerateContentConfig(**kwargs)
 
     async def _call_generate(
@@ -123,7 +128,8 @@ class GeminiService:
     ) -> Any:
         """Call Gemini generate_content with timeout and safe thinking_config fallback."""
         timeout_sec = float(getattr(self.settings, "gemini_timeout_seconds", 35.0) or 35.0)
-        cfg = self._fast_config(**dict(config_kwargs))
+        cfg = self._fast_config(model=model, **dict(config_kwargs))
+        used_thinking = getattr(cfg, "thinking_config", None) is not None
         try:
             return await asyncio.wait_for(
                 self.client.aio.models.generate_content(
@@ -134,12 +140,12 @@ class GeminiService:
                 timeout=timeout_sec,
             )
         except Exception as exc:
-            msg = str(exc).lower()
-            if (
-                not self._disable_thinking_config
-                and "thinking" in msg
-                and ("unsupported" in msg or "invalid" in msg or "400" in msg)
+            status_code = getattr(exc, "code", None)
+            msg = str(exc).upper()
+            if used_thinking and not self._disable_thinking_config and (
+                status_code == 400 or "INVALID_ARGUMENT" in msg or "THINKING" in msg
             ):
+                logger.warning("Model %s rejected thinking_config; disabling thinking_config fallback.", model)
                 self._disable_thinking_config = True
                 fallback_cfg = types.GenerateContentConfig(**dict(config_kwargs))
                 return await asyncio.wait_for(
