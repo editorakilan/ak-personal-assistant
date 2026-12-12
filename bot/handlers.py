@@ -40,6 +40,7 @@ from bot.scheduler import (
     format_ist_datetime,
 )
 from bot.tools import ToolContext, ToolRegistry
+from bot.web_tools import format_cricket_report
 
 logger = logging.getLogger(__name__)
 
@@ -303,7 +304,14 @@ class AssistantHandlers:
                         self._format_email_confirmation(pe),
                         reply_markup=build_email_confirm_keyboard(pe.id),
                     )
+            elif kind == "send_image" and 0 <= obj_id < len(self.tool_ctx.pending_images):
+                img_bytes, mime_type, prompt_txt = self.tool_ctx.pending_images[obj_id]
+                ext = "png" if "png" in mime_type else ("webp" if "webp" in mime_type else "jpg")
+                bio = io.BytesIO(img_bytes)
+                bio.name = f"generated_{obj_id + 1}.{ext}"
+                await message.reply_photo(photo=bio, caption=f"🎨 {prompt_txt[:950]}")
 
+        self.tool_ctx.pending_images.clear()
         warnings = list(self.tool_ctx.pending_warnings)
         self.tool_ctx.pending_warnings.clear()
         for w in warnings:
@@ -327,6 +335,9 @@ class AssistantHandlers:
             "• /list [job|work|personal] | /today | /delete <id>\n"
             "• /todo add <text> | /todo list | /todo done <id>\n"
             "• /note <text> | /notes | /findnote <word>\n\n"
+            "ChatGPT, Vision, Image Creation & Live Info:\n"
+            "• Ask anything, send a photo/PDF/code file, or ask for weather/web lookup\n"
+            "• /imagine <idea> | /cricket [team] | /recipe <dish or ingredients>\n\n"
             "Google Calendar, Email & Messaging:\n"
             "• /calendar [today|week|status|add <YYYY-MM-DD HH:MM> | <title>]\n"
             "• /email [to@example.com | subject | body]\n"
@@ -1227,10 +1238,121 @@ class AssistantHandlers:
         if _resolve_audio_attachment(update.message) is not None:
             await self.voice_handler(update, context)
             return
-        await update.message.reply_text(
-            "📄 I can analyze images (JPG/PNG/WEBP) and transcribe audio files (MP3/M4A/OGG/WAV). "
-            "Please share a photo or audio clip!"
+
+        doc = getattr(update.message, "document", None)
+        if doc is None:
+            return
+        fname = (getattr(doc, "file_name", None) or "document").strip()
+        lower_name = fname.lower()
+        raw_mime = (getattr(doc, "mime_type", None) or "").lower()
+        text_exts = (
+            ".txt", ".md", ".csv", ".json", ".py", ".js", ".ts", ".tsx", ".jsx",
+            ".html", ".css", ".xml", ".yaml", ".yml", ".log", ".sql", ".java",
+            ".c", ".cpp", ".h", ".go", ".rs", ".sh", ".ps1", ".env", ".ini", ".toml",
         )
+        is_pdf = raw_mime == "application/pdf" or lower_name.endswith(".pdf")
+        is_text = raw_mime.startswith("text/") or raw_mime in ("application/json", "application/xml") or any(
+            lower_name.endswith(ext) for ext in text_exts
+        )
+        if not is_pdf and not is_text:
+            await update.message.reply_text(
+                "📄 I can analyze images, audio files, PDFs, and text/code/CSV/JSON files. "
+                f"File `{fname}` is not a supported format yet.",
+                parse_mode="Markdown",
+            )
+            return
+
+        file_size = getattr(doc, "file_size", None)
+        if file_size and file_size > 15 * 1024 * 1024:
+            await update.message.reply_text("📦 File is too large (>15 MB). Please send a smaller file.")
+            return
+
+        caption = (getattr(update.message, "caption", None) or "").strip()
+        mime_to_use = "application/pdf" if is_pdf else (raw_mime or "text/plain")
+        try:
+            async with self._typing_indicator(update, context):
+                tg_file = await doc.get_file()
+                buf = bytearray()
+                await tg_file.download_as_bytearray(buf)
+                reply_text, warnings = await self.gemini.process_document(
+                    chat_id=update.effective_chat.id,
+                    doc_bytes=bytes(buf),
+                    mime_type=mime_to_use,
+                    filename=fname,
+                    caption=caption,
+                    tool_registry=self.tools,
+                    source="forwarded",
+                )
+        except GeminiRateLimitError as exc:
+            await update.message.reply_text(str(exc))
+            return
+        except TimeoutError:
+            await update.message.reply_text("⏱️ File analysis timed out. Please try again.")
+            return
+        except Exception:
+            logger.exception("Document analysis failed")
+            await update.message.reply_text("⚠️ Could not read that document right now. Please try again.")
+            return
+
+        await self._send_chunks(update.message, reply_text, disable_preview=True)
+        await self._flush_pending_ui_actions(update.message)
+        for w in warnings:
+            await update.message.reply_text(w)
+
+    async def cricket_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.is_authorized(update) or not update.message:
+            return
+        query = " ".join(context.args).strip() if context.args else ""
+        async with self._typing_indicator(update, context):
+            res = await self.tools.execute("get_cricket_scores", {"query": query})
+        report = format_cricket_report(res)
+        await self._send_chunks(update.message, report, disable_preview=True)
+
+    async def imagine_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.is_authorized(update) or not update.message:
+            return
+        prompt = (update.message.text or "").partition(" ")[2].strip()
+        if not prompt:
+            await update.message.reply_text(
+                "Usage: `/imagine <your idea>`\n"
+                "Example: `/imagine Futuristic Chennai Marina beach at sunset, cyberpunk neon style`",
+                parse_mode="Markdown",
+            )
+            return
+
+        try:
+            async with self._typing_indicator(update, context):
+                res = await self.tools.execute("generate_image", {"prompt": prompt, "aspect": "square"})
+        except Exception:
+            logger.exception("Image generation failed")
+            await update.message.reply_text("⚠️ Could not generate that image right now.")
+            return
+
+        if not res.get("ok"):
+            await update.message.reply_text(f"❌ {res.get('error', 'Image generation failed.')}")
+            return
+        await self._flush_pending_ui_actions(update.message)
+
+    async def recipe_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.is_authorized(update) or not update.message:
+            return
+        query = (update.message.text or "").partition(" ")[2].strip()
+        if not query:
+            await update.message.reply_text(
+                "Usage: `/recipe <dish name or ingredients>`\n"
+                "Examples:\n"
+                "• `/recipe Chettinad chicken curry`\n"
+                "• `/recipe quick dinner with eggs, tomato, and rice`\n"
+                "Or send a photo of your ingredients!",
+                parse_mode="Markdown",
+            )
+            return
+        prompt = (
+            f"Give me a delicious, practical recipe and chef tips for: {query}\n"
+            "Include: Prep & Cook Time, Ingredients with measurements, Step-by-Step Instructions, "
+            "Pro Chef Tips, and Easy Substitutes."
+        )
+        await self._run_text_pipeline(update, prompt, source="text", context=context)
 
     async def voice_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.is_authorized(update) or not update.message:
@@ -1571,6 +1693,9 @@ BOT_COMMANDS: list[BotCommand] = [
     BotCommand("msg", "Send message to anyone (contact, phone, @user)"),
     BotCommand("email", "Send an email directly to any email address"),
     BotCommand("addcontact", "Save a contact (/addcontact Name | phone/email)"),
+    BotCommand("cricket", "Live cricket scores (/cricket or /cricket India)"),
+    BotCommand("imagine", "Create an AI image from your idea (/imagine <prompt>)"),
+    BotCommand("recipe", "Get food recipes & cooking tips (/recipe <dish>)"),
     BotCommand("calendar", "Google Calendar (/calendar, week, add, status)"),
     BotCommand("book", "Get search-only booking links"),
     BotCommand("review", "Show weekly review summary"),
@@ -1619,6 +1744,9 @@ def register_handlers(app: Application, h: AssistantHandlers) -> None:
     app.add_handler(CommandHandler("email", h.email_cmd))
     app.add_handler(CommandHandler("addcontact", h.addcontact_cmd))
     app.add_handler(CommandHandler("calendar", h.calendar_cmd))
+    app.add_handler(CommandHandler("cricket", h.cricket_cmd))
+    app.add_handler(CommandHandler("imagine", h.imagine_cmd))
+    app.add_handler(CommandHandler("recipe", h.recipe_cmd))
     app.add_handler(CommandHandler("book", h.book_cmd))
     app.add_handler(CommandHandler("review", h.review_cmd))
     app.add_handler(CommandHandler("export", h.export_cmd))

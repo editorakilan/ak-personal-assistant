@@ -73,6 +73,7 @@ class Settings:
     use_search_grounding: bool = False
     default_news_mode: str = "tamil"
     gemini_transcribe_model: str = "gemini-3.5-flash"
+    gemini_image_model: str = ""
     gemini_timeout_seconds: float = 35.0
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 587
@@ -151,6 +152,7 @@ def load_settings(env_path: str | Path | None = None, require_secrets: bool = Tr
         gemini_transcribe_model=(
             os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
         ),
+        gemini_image_model=os.getenv("GEMINI_IMAGE_MODEL", "").strip(),
         gemini_timeout_seconds=max(5.0, float(os.getenv("GEMINI_TIMEOUT_SECONDS", "35"))),
         smtp_host=os.getenv("SMTP_HOST", "smtp.gmail.com").strip() or "smtp.gmail.com",
         smtp_port=int(os.getenv("SMTP_PORT", "587").strip() or "587"),

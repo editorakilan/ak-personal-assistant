@@ -24,6 +24,12 @@ from bot.db import Database
 from bot.email_service import EmailService, is_valid_email
 from bot.news_service import NewsService
 from bot.scheduler import ReminderScheduler, format_ist_datetime
+from bot.web_tools import (
+    fetch_cricket_scores,
+    fetch_weather,
+    generate_image as generate_ai_image,
+    web_search as run_web_search,
+)
 
 
 @dataclass
@@ -41,8 +47,10 @@ class ToolContext:
     news: NewsService | None = None
     gemini: Any = None
     use_search_grounding: bool = False
+    web_http_get: Any = None
     pending_ui_actions: list[tuple[str, int]] = field(default_factory=list)
     pending_warnings: list[str] = field(default_factory=list)
+    pending_images: list[tuple[bytes, str, str]] = field(default_factory=list)
 
 
 ToolHandler = Callable[..., dict[str, Any] | Awaitable[dict[str, Any]]]
@@ -416,6 +424,89 @@ class ToolRegistry:
             handler=self._add_todo,
         )
 
+        self.register(
+            name="get_cricket_scores",
+            declaration=types.FunctionDeclaration(
+                name="get_cricket_scores",
+                description=(
+                    "Get live cricket match scores (ESPNcricinfo) and recent cricket match results/updates "
+                    "(e.g. India, IPL, CSK, Australia, Test, ODI, T20)."
+                ),
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "query": types.Schema(
+                            type=types.Type.STRING,
+                            description="Optional team, tournament, or match filter (e.g. 'India', 'IPL', 'CSK').",
+                        ),
+                    },
+                ),
+            ),
+            handler=self._get_cricket_scores,
+        )
+
+        self.register(
+            name="get_weather",
+            declaration=types.FunctionDeclaration(
+                name="get_weather",
+                description="Get current weather and 3-day forecast for any city or location.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "location": types.Schema(type=types.Type.STRING, description="City or place name (e.g. 'Chennai')."),
+                    },
+                    required=["location"],
+                ),
+            ),
+            handler=self._get_weather,
+        )
+
+        self.register(
+            name="web_search",
+            declaration=types.FunctionDeclaration(
+                name="web_search",
+                description=(
+                    "Search the web for live or recent information (sports results, current events, facts, "
+                    "prices, releases, general web lookup)."
+                ),
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "query": types.Schema(type=types.Type.STRING, description="Search query."),
+                    },
+                    required=["query"],
+                ),
+            ),
+            handler=self._web_search,
+        )
+
+        self.register(
+            name="generate_image",
+            declaration=types.FunctionDeclaration(
+                name="generate_image",
+                description=(
+                    "Create/generate a new AI image from the user's idea or description and send it directly in chat. "
+                    "Always write a detailed, vivid English visual prompt."
+                ),
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "prompt": types.Schema(
+                            type=types.Type.STRING,
+                            description="Detailed English visual description of the image to generate.",
+                        ),
+                        "aspect": types.Schema(
+                            type=types.Type.STRING,
+                            description="Optional aspect ratio: 'square', 'landscape', or 'portrait'.",
+                            enum=["square", "landscape", "portrait"],
+                        ),
+                    },
+                    required=["prompt"],
+                ),
+            ),
+            handler=self._generate_image,
+        )
+
         if self.ctx.use_search_grounding:
             self.register(
                 name="search_current_events",
@@ -776,6 +867,48 @@ class ToolRegistry:
     def _add_todo(self, text: str) -> dict[str, Any]:
         todo = self.ctx.db.create_todo(text=text)
         return {"ok": True, "id": todo.id, "text": todo.text}
+
+    async def _get_cricket_scores(self, query: str = "") -> dict[str, Any]:
+        return await fetch_cricket_scores(query=query, http_get=self.ctx.web_http_get)
+
+    async def _get_weather(self, location: str) -> dict[str, Any]:
+        return await fetch_weather(location=location, http_get=self.ctx.web_http_get)
+
+    async def _web_search(self, query: str) -> dict[str, Any]:
+        return await run_web_search(query=query, http_get=self.ctx.web_http_get)
+
+    async def _generate_image(self, prompt: str, aspect: str = "square") -> dict[str, Any]:
+        dims = {
+            "square": (1024, 1024),
+            "landscape": (1280, 720),
+            "portrait": (720, 1280),
+        }.get((aspect or "square").strip().lower(), (1024, 1024))
+        gemini_client = getattr(self.ctx.gemini, "client", None) if self.ctx.gemini is not None else None
+        gemini_img_model = (
+            getattr(getattr(self.ctx.gemini, "settings", None), "gemini_image_model", "")
+            if self.ctx.gemini is not None
+            else ""
+        )
+        res = await generate_ai_image(
+            prompt=prompt,
+            width=dims[0],
+            height=dims[1],
+            gemini_client=gemini_client,
+            gemini_image_model=gemini_img_model,
+            http_get=self.ctx.web_http_get,
+        )
+        if not res.get("ok"):
+            return res
+        img_idx = len(self.ctx.pending_images)
+        self.ctx.pending_images.append((res["image_bytes"], res["mime_type"], res["prompt"]))
+        self.ctx.pending_ui_actions.append(("send_image", img_idx))
+        return {
+            "ok": True,
+            "queued_for_telegram": True,
+            "prompt": res["prompt"],
+            "provider": res.get("provider", "ai"),
+            "note": "The generated image will be sent automatically right after your reply.",
+        }
 
     async def _search_current_events(self, query: str) -> dict[str, Any]:
         if self.ctx.gemini is None:

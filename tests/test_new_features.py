@@ -372,7 +372,7 @@ async def test_speed_thinking_budget_timeout_fallback_and_chatgpt_persona(tmp_pa
     )
     assert "detailed explanation" in reply
     call_cfg = fake_client.calls[0]["config"]
-    assert "ChatGPT-like" in call_cfg.system_instruction
+    assert "ChatGPT" in call_cfg.system_instruction
     assert call_cfg.thinking_config.thinking_budget == 0
     assert CHAT_MEMORY_LIMIT == 24
 
@@ -425,3 +425,166 @@ async def test_speed_thinking_budget_timeout_fallback_and_chatgpt_persona(tmp_pa
         assert int(app.concurrent_updates) > 0
     finally:
         sched.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cricket_weather_web_search_image_generation_recipe_and_docs(tmp_path: Path):
+    settings = make_settings(tmp_path)
+    db = Database(settings.database_path, tz=settings.tz)
+    scheduler = ReminderScheduler(settings.scheduler_db_path, db=db, tz=settings.tz)
+
+    cric_xml = """<?xml version="1.0" encoding="UTF-8" ?>
+    <rss version="2.0"><channel><title>Cricinfo Live Scores</title>
+      <item><title>India 245/3 * v Australia 240/10</title><link>https://cricinfo.com/m1</link><description>India need 10 runs</description></item>
+      <item><title>Nepal 172/7 * v Jersey 168/9</title><link>https://cricinfo.com/m2</link></item>
+    </channel></rss>"""
+
+    gnews_xml = """<?xml version="1.0" encoding="UTF-8" ?>
+    <rss version="2.0"><channel><title>Google News</title>
+      <item><title>India beats Australia by 7 wickets - ESPNcricinfo</title><link>https://news.google.com/1</link><pubDate>Sat, 12 Dec 2026 10:00:00 GMT</pubDate></item>
+    </channel></rss>"""
+
+    async def fake_http_get(url: str, timeout: float = 8.0, params=None):
+        if "livescores.xml" in url:
+            return SimpleNamespace(status_code=200, text=cric_xml, headers={"content-type": "application/xml"})
+        if "news.google.com" in url:
+            return SimpleNamespace(status_code=200, text=gnews_xml, headers={"content-type": "application/xml"})
+        if "duckduckgo.com" in url:
+            return SimpleNamespace(
+                status_code=200,
+                headers={"content-type": "application/json"},
+                json=lambda: {"AbstractText": "Test summary", "AbstractURL": "https://example.com", "RelatedTopics": []},
+            )
+        if "geocoding-api.open-meteo.com" in url:
+            return SimpleNamespace(
+                status_code=200,
+                headers={"content-type": "application/json"},
+                json=lambda: {"results": [{"name": "Chennai", "admin1": "Tamil Nadu", "country": "India", "latitude": 13.08, "longitude": 80.27}]},
+            )
+        if "api.open-meteo.com" in url:
+            return SimpleNamespace(
+                status_code=200,
+                headers={"content-type": "application/json"},
+                json=lambda: {
+                    "current": {"temperature_2m": 30.5, "relative_humidity_2m": 70, "apparent_temperature": 33.0, "weather_code": 2, "wind_speed_10m": 12.0},
+                    "daily": {"time": ["2026-12-12"], "temperature_2m_max": [32.0], "temperature_2m_min": [25.0], "precipitation_probability_max": [15], "weather_code": [2]},
+                },
+            )
+        if "pollinations.ai" in url:
+            return SimpleNamespace(
+                status_code=200,
+                content=b"\xff\xd8\xff\xe0" + b"0" * 1000,
+                headers={"content-type": "image/jpeg"},
+            )
+        return SimpleNamespace(status_code=404, text="", content=b"", headers={})
+
+    fake_client = FakeGeminiClient(
+        [
+            SimpleNamespace(text="Here is a delicious Chettinad chicken curry recipe with chef tips!", function_calls=[]),
+            SimpleNamespace(text="Summary of the PDF report.", function_calls=[]),
+            SimpleNamespace(text="This Python script prints Hello World.", function_calls=[]),
+        ]
+    )
+    gemini = GeminiService(settings=settings, db=db, client=fake_client)
+    ctx = ToolContext(
+        db=db,
+        scheduler=scheduler,
+        tz=settings.tz,
+        chat_id=settings.telegram_chat_id,
+        gemini=gemini,
+        web_http_get=fake_http_get,
+    )
+    tools = ToolRegistry(ctx)
+    handlers = AssistantHandlers(
+        settings=settings, db=db, scheduler=scheduler, gemini=gemini, tools=tools, tool_ctx=ctx
+    )
+
+    # 1. /cricket India -> returns live Cricinfo score
+    cric_msg = SimpleNamespace(reply_text=AsyncMock())
+    await handlers.cricket_cmd(
+        SimpleNamespace(effective_chat=SimpleNamespace(id=settings.telegram_chat_id), message=cric_msg),
+        SimpleNamespace(args=["India"]),
+    )
+    cric_out = cric_msg.reply_text.call_args[0][0]
+    assert "India 245/3" in cric_out
+    assert "Nepal" not in cric_out
+
+    # 2. Weather & Web Search tools
+    w_res = await tools.execute("get_weather", {"location": "Chennai"})
+    assert w_res["ok"] is True
+    assert w_res["temperature_c"] == 30.5
+    assert "Chennai" in w_res["location"]
+
+    s_res = await tools.execute("web_search", {"query": "India vs Australia"})
+    assert s_res["ok"] is True
+    assert s_res["instant_summary"] == "Test summary"
+    assert len(s_res["results"]) == 1
+
+    # 3. /imagine creates image and sends photo via reply_photo
+    img_msg = SimpleNamespace(
+        reply_text=AsyncMock(),
+        reply_photo=AsyncMock(),
+        text="/imagine Cyberpunk Marina Beach at sunset",
+    )
+    await handlers.imagine_cmd(
+        SimpleNamespace(effective_chat=SimpleNamespace(id=settings.telegram_chat_id), message=img_msg),
+        SimpleNamespace(args=[]),
+    )
+    img_msg.reply_photo.assert_awaited_once()
+    assert "Cyberpunk Marina Beach" in img_msg.reply_photo.call_args.kwargs["caption"]
+
+    # 4. /recipe sends structured cooking prompt to Gemini
+    rec_msg = SimpleNamespace(reply_text=AsyncMock(), text="/recipe Chettinad chicken curry")
+    await handlers.recipe_cmd(
+        SimpleNamespace(effective_chat=SimpleNamespace(id=settings.telegram_chat_id), message=rec_msg),
+        SimpleNamespace(args=[]),
+    )
+    assert "Chettinad chicken curry" in rec_msg.reply_text.call_args[0][0]
+    assert "Ingredients" in fake_client.calls[0]["contents"][-1].parts[0].text
+
+    # 5. PDF and Python code file analysis via document_handler
+    async def fake_pdf_dl(buf: bytearray):
+        buf.extend(b"%PDF-1.4 fake pdf")
+
+    pdf_msg = SimpleNamespace(
+        reply_text=AsyncMock(),
+        photo=None,
+        voice=None,
+        audio=None,
+        caption="summarize",
+        document=SimpleNamespace(
+            file_size=1024,
+            mime_type="application/pdf",
+            file_name="report.pdf",
+            get_file=AsyncMock(return_value=SimpleNamespace(download_as_bytearray=fake_pdf_dl)),
+        ),
+    )
+    await handlers.document_handler(
+        SimpleNamespace(effective_chat=SimpleNamespace(id=settings.telegram_chat_id), message=pdf_msg),
+        SimpleNamespace(),
+    )
+    assert "Summary of the PDF report." in pdf_msg.reply_text.call_args[0][0]
+    assert fake_client.calls[1]["contents"][-1].parts[0].inline_data.mime_type == "application/pdf"
+
+    async def fake_py_dl(buf: bytearray):
+        buf.extend(b"print('Hello World')\n")
+
+    py_msg = SimpleNamespace(
+        reply_text=AsyncMock(),
+        photo=None,
+        voice=None,
+        audio=None,
+        caption="explain this code",
+        document=SimpleNamespace(
+            file_size=256,
+            mime_type="text/x-python",
+            file_name="app.py",
+            get_file=AsyncMock(return_value=SimpleNamespace(download_as_bytearray=fake_py_dl)),
+        ),
+    )
+    await handlers.document_handler(
+        SimpleNamespace(effective_chat=SimpleNamespace(id=settings.telegram_chat_id), message=py_msg),
+        SimpleNamespace(),
+    )
+    assert "Hello World" in py_msg.reply_text.call_args[0][0]
+    assert "print('Hello World')" in fake_client.calls[2]["contents"][-1].parts[0].text

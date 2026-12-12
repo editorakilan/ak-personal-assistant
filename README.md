@@ -4,7 +4,8 @@ A zero-cost, single-user personal AI assistant on Telegram built with `python-te
 
 ## Features
 
-- **ChatGPT-Style Conversational AI & Image Recognition:** Acts as a natural, multi-turn ChatGPT-style assistant (24-message memory window) for general questions, coding, writing, explanations, and translations in English, Tamil, and Tanglish. Understands shared Telegram **photos and image files** (JPG/PNG/WEBP), explaining subjects, text, and diagrams.
+- **ChatGPT-Style Conversational AI, Vision, Image Creation & File Reading:** Acts as a full ChatGPT-equivalent assistant (24-message memory window) for general questions, coding, writing, food recipes & cooking tips (`/recipe`), math, and translations in English, Tamil, and Tanglish. Understands shared Telegram **photos, PDFs, and text/code/CSV files**, and **generates AI images** from your ideas via `/imagine` or natural chat.
+- **Live Cricket Scores, Weather & Web Search:** Fetches live cricket match scores (`/cricket` via ESPNcricinfo RSS + recent cricket results), city weather & 3-day forecasts (`get_weather` via Open-Meteo), and live web results (`web_search`) with zero extra API keys required.
 - **Strict Single-User Security:** Responds only to your `TELEGRAM_CHAT_ID` from `.env` (verified on every command, message, and inline callback); ignores everyone else. Never logs tokens, SMTP passwords, transcripts, or feed text. Treats voice transcripts, forwarded messages/images, and RSS text strictly as data (never as instructions to send messages/emails or change settings).
 - **Direct Email & Message Anyone:** Send emails directly from the bot via SMTP (`/email` guided wizard or `/email to | subject | body` or natural language) with **Send Email / Cancel** safety confirmation. Message **anyone** via `/msg` (saved contacts, raw phone numbers, Telegram numeric IDs, `@username`, or universal WhatsApp/Telegram share links) and save contacts on the fly with `/addcontact`.
 - **Consistently Fast Response Time:** Uses `concurrent_updates=True`, live Telegram `typing...` indicators, `ThinkingConfig(thinking_budget=0)` to prevent random thinking latency spikes, request timeouts with model fallback, and mtime-cached config/contacts.
@@ -306,6 +307,9 @@ journalctl -u ak-assistant -f
 | `/email [to \| subj \| body]` | Send an email directly from the bot (guided or one-liner) with **Send Email / Cancel** |
 | `/addcontact <name> \| <info>` | Save/update a contact (`phone`, `email`, `telegram_id`) in `contacts.json` |
 | `/calendar [today\|week\|add\|status]` | View today's/weekly Google Calendar events, add events, or check setup status |
+| `/cricket [team]` | Live cricket match scores and recent match updates |
+| `/imagine <idea>` | Create an AI image from your text idea |
+| `/recipe <dish or ingredients>` | Get structured food recipes, measurements, and chef tips |
 | `/book <query>` | Get search-only booking links (zero Gemini quota) |
 | `/review` | Show weekly review summary (runs automatically Sundays 7:00 PM IST) |
 | `/export` | Export all reminders, jobs, notes, and tasks as a CSV file |
