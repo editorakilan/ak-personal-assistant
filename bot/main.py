@@ -22,6 +22,7 @@ from bot.health import HealthServer
 from bot.news_service import NewsService
 from bot.scheduler import ReminderScheduler
 from bot.tools import ToolContext, ToolRegistry
+from bot.video_service import VideoDownloader
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,7 @@ def build_application(settings: Settings) -> tuple[Application, ReminderSchedule
         use_search_grounding=settings.use_search_grounding,
     )
     tools = ToolRegistry(tool_ctx)
+    video_downloader = VideoDownloader()
     health_server = HealthServer(port=settings.port, ping_fn=db.ping) if settings.port else None
 
     async def send_scheduled_text(bot: object, text: str) -> None:
@@ -156,6 +158,7 @@ def build_application(settings: Settings) -> tuple[Application, ReminderSchedule
         calendar=calendar,
         email=email,
         tool_ctx=tool_ctx,
+        video_downloader=video_downloader,
     )
     register_handlers(app, handlers)
     return app, scheduler

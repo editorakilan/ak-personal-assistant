@@ -33,6 +33,12 @@ from bot.db import Database, PendingEmail, PendingMessage, Reminder
 from bot.email_service import EmailService, is_valid_email
 from bot.gemini_service import GeminiRateLimitError, GeminiService
 from bot.news_service import NewsService
+from bot.video_service import (
+    DownloadedVideo,
+    VideoDownloader,
+    VideoDownloadError,
+    extract_standalone_video_url,
+)
 from bot.scheduler import (
     CATEGORY_LABELS,
     ReminderScheduler,
@@ -171,6 +177,7 @@ class AssistantHandlers:
         calendar: CalendarService | None = None,
         email: EmailService | None = None,
         tool_ctx: ToolContext | None = None,
+        video_downloader: VideoDownloader | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -181,6 +188,7 @@ class AssistantHandlers:
         self.calendar = calendar
         self.email = email
         self.tool_ctx = tool_ctx
+        self.video_downloader = video_downloader
 
     def is_authorized(self, update: Update) -> bool:
         chat = update.effective_chat
@@ -337,7 +345,8 @@ class AssistantHandlers:
             "• /note <text> | /notes | /findnote <word>\n\n"
             "ChatGPT, Vision, Image Creation & Live Info:\n"
             "• Ask anything, send a photo/PDF/code file, or ask for weather/web lookup\n"
-            "• /imagine <idea> | /cricket [team] | /recipe <dish or ingredients>\n\n"
+            "• /imagine <idea> | /cricket [team] | /recipe <dish or ingredients>\n"
+            "• /dl <video link> (or just paste a YouTube/X/IG/FB link, up to 49 MB)\n\n"
             "Google Calendar, Email & Messaging:\n"
             "• /calendar [today|week|status|add <YYYY-MM-DD HH:MM> | <title>]\n"
             "• /email [to@example.com | subject | body]\n"
@@ -1143,6 +1152,12 @@ class AssistantHandlers:
         if source == "text" and await self._handle_pending_email_flow(update, text):
             return
 
+        if source == "text" and self.video_downloader is not None:
+            video_url = extract_standalone_video_url(text)
+            if video_url:
+                await self._handle_video_download(update, video_url, context=context)
+                return
+
         try:
             async with self._typing_indicator(update, context):
                 reply_text, warnings = await self.gemini.process_message(
@@ -1166,6 +1181,79 @@ class AssistantHandlers:
         await self._flush_pending_ui_actions(update.message)
         for w in warnings:
             await update.message.reply_text(w)
+
+    async def _handle_video_download(
+        self,
+        update: Update,
+        url: str,
+        context: Any = None,
+    ) -> None:
+        if not update.message:
+            return
+        if self.video_downloader is None:
+            await update.message.reply_text("⚠️ Video downloader is not configured.")
+            return
+
+        status_msg = await update.message.reply_text("⬇️ Downloading highest quality (up to 49 MB)...")
+
+        async def _send_video(video: DownloadedVideo) -> None:
+            size_mb = video.file_size / (1024 * 1024)
+            res_tag = f"{video.height}p" if video.height else ""
+            meta = " • ".join(p for p in (video.extractor, res_tag, f"{size_mb:.1f} MB") if p)
+            caption = f"🎬 {video.title}"
+            if meta:
+                caption = f"{caption}\n{meta}"
+            caption = caption[:1000]
+
+            with open(video.file_path, "rb") as fh:
+                await update.message.reply_video(
+                    video=fh,
+                    caption=caption,
+                    supports_streaming=True,
+                    width=video.width,
+                    height=video.height,
+                    duration=video.duration,
+                    read_timeout=120.0,
+                    write_timeout=120.0,
+                    connect_timeout=20.0,
+                )
+
+        try:
+            async with self._typing_indicator(update, context):
+                await self.video_downloader.download_and_send(url, on_ready=_send_video)
+        except VideoDownloadError as exc:
+            try:
+                await status_msg.edit_text(str(exc))
+            except Exception:
+                await update.message.reply_text(str(exc))
+            return
+        except Exception:
+            logger.exception("Unexpected error during video download")
+            msg = "⚠️ Could not download or upload that video right now. Please try again."
+            try:
+                await status_msg.edit_text(msg)
+            except Exception:
+                await update.message.reply_text(msg)
+            return
+
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+    async def dl_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.is_authorized(update) or not update.message:
+            return
+        raw_url = " ".join(context.args).strip() if context.args else ""
+        if not raw_url:
+            await update.message.reply_text(
+                "Usage: `/dl <video url>`\n"
+                "Or just paste a YouTube, X/Twitter, Instagram, Facebook, or Reddit video link in chat.\n"
+                "Max upload size: 49 MB (Telegram Bot API limit).",
+                parse_mode="Markdown",
+            )
+            return
+        await self._handle_video_download(update, raw_url, context=context)
 
     async def text_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.is_authorized(update) or not update.message or not update.message.text:
@@ -1694,6 +1782,7 @@ BOT_COMMANDS: list[BotCommand] = [
     BotCommand("email", "Send an email directly to any email address"),
     BotCommand("addcontact", "Save a contact (/addcontact Name | phone/email)"),
     BotCommand("cricket", "Live cricket scores (/cricket or /cricket India)"),
+    BotCommand("dl", "Download video from link (YouTube, X, IG, FB, etc.)"),
     BotCommand("imagine", "Create an AI image from your idea (/imagine <prompt>)"),
     BotCommand("recipe", "Get food recipes & cooking tips (/recipe <dish>)"),
     BotCommand("calendar", "Google Calendar (/calendar, week, add, status)"),
@@ -1745,6 +1834,7 @@ def register_handlers(app: Application, h: AssistantHandlers) -> None:
     app.add_handler(CommandHandler("addcontact", h.addcontact_cmd))
     app.add_handler(CommandHandler("calendar", h.calendar_cmd))
     app.add_handler(CommandHandler("cricket", h.cricket_cmd))
+    app.add_handler(CommandHandler("dl", h.dl_cmd))
     app.add_handler(CommandHandler("imagine", h.imagine_cmd))
     app.add_handler(CommandHandler("recipe", h.recipe_cmd))
     app.add_handler(CommandHandler("book", h.book_cmd))
