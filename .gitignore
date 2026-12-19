@@ -7,6 +7,7 @@ env/
 .env
 credentials.json
 token.json
+cookies*.txt
 
 # Personal data & SQLite databases
 data/

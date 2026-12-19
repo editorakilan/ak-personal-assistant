@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import importlib.util
 import ipaddress
 import logging
 import os
@@ -190,29 +193,13 @@ def get_ffmpeg_path() -> str | None:
     return None
 
 
-def _friendly_download_error(exc: Exception) -> str:
-    msg = str(exc or "").strip()
-    low = msg.lower()
-    if "larger than max-filesize" in low or "max-filesize" in low or "exceeds" in low:
-        return (
-            "📦 This video is larger than Telegram's 50 MB bot upload limit.\n"
-            "Try a shorter clip or download it on your PC."
-        )
-    if "drm" in low:
-        return "🔒 DRM-protected videos cannot be downloaded."
-    if any(k in low for k in ("sign in to confirm", "not a bot", "cookies", "login required")):
-        return (
-            "🔒 This platform blocked the cloud server or requires login/cookies for this video.\n"
-            "Public X/Twitter, Reddit, and shorter direct links usually work best on Render."
-        )
-    if any(k in low for k in ("private video", "unavailable", "content isn't available", "been removed")):
-        return "⚠️ This video is private, unavailable, or removed."
-    if "unsupported url" in low:
-        return "⚠️ That link is not a supported video page."
-    if isinstance(exc, VideoDownloadError):
-        return str(exc)
-    short = msg.splitlines()[0][:200] if msg else type(exc).__name__
-    return f"⚠️ Could not download this video: {short}"
+def _is_instagram_url(url: str) -> bool:
+    """Return True if URL hostname belongs to Instagram."""
+    try:
+        host = (urlsplit(url).hostname or "").strip().lower().rstrip(".")
+    except Exception:
+        return False
+    return any(host == d or host.endswith(f".{d}") for d in ("instagram.com",))
 
 
 def is_youtube_url(url: str) -> bool:
@@ -224,21 +211,213 @@ def is_youtube_url(url: str) -> bool:
     return any(host == d or host.endswith(f".{d}") for d in ("youtube.com", "youtu.be", "music.youtube.com"))
 
 
-_YOUTUBE_CLIENT_FALLBACKS: tuple[list[str] | None, ...] = (
-    None,  # yt-dlp default first
+def _strip_ytdlp_noise(msg: str) -> str:
+    """Remove raw yt-dlp bug-report/upgrade boilerplate before showing errors to users."""
+    cleaned = msg.strip()
+    cleaned = re.sub(r";?\s*please report this issue.*$", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"\s*See\s+https://github\.com/yt-dlp/\S+.*$", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"\s*Confirm you are on the latest version using\s+yt-dlp.*$", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*[^:]+:\s*)?", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.strip().rstrip(";")
+    return cleaned.splitlines()[0][:200] if cleaned else ""
+
+
+def _friendly_download_error(
+    exc: Exception,
+    *,
+    url: str = "",
+    used_cookies: bool = False,
+) -> str:
+    msg = str(exc or "").strip()
+    low = msg.lower()
+    if "larger than max-filesize" in low or "max-filesize" in low or "exceeds" in low:
+        return (
+            "📦 This video is larger than Telegram's 50 MB bot upload limit.\n"
+            "Try a shorter clip or download it on your PC."
+        )
+    if any(k in low for k in ("there is no video in this post", "no video could be found")):
+        return "⚠️ No video was found in that post (it may be an image-only post)."
+    if any(k in low for k in ("private video", "has been removed", "video is no longer available", "members-only")):
+        return "⚠️ This video is private, members-only, or removed."
+    if any(k in low for k in ("http error 429", "too many requests", "rate-limit reached", "rate limit")):
+        if _is_instagram_url(url) and not used_cookies:
+            return (
+                "⏳ Instagram rate-limited the server (login/cookies required).\n"
+                "Set INSTAGRAM_COOKIES_TXT (from a secondary account) in Render, or try again later."
+            )
+        return "⏳ This platform rate-limited the server. Please try again in a few minutes."
+    if any(
+        k in low
+        for k in (
+            "sign in to confirm",
+            "not a bot",
+            "login required",
+            "empty media response",
+            "requested content is not available",
+            "checkpoint_required",
+            "use --cookies",
+            "cookies-from-browser",
+            "age-restricted",
+            "confirm your age",
+        )
+    ):
+        if _is_instagram_url(url):
+            if used_cookies:
+                return (
+                    "🔒 Instagram blocked this request even with cookies (cookies may have expired "
+                    "or Instagram flagged the cloud IP). Refresh INSTAGRAM_COOKIES_TXT and try again."
+                )
+            return (
+                "🔒 Instagram requires login/cookies for this video from a cloud server.\n"
+                "Set INSTAGRAM_COOKIES_TXT (ideally from a secondary account) in Render env vars."
+            )
+        if is_youtube_url(url):
+            if used_cookies:
+                return (
+                    "🔒 YouTube blocked this request even with cookies (cookies may have expired "
+                    "or YouTube flagged the cloud IP). Refresh YOUTUBE_COOKIES_TXT and try again."
+                )
+            return (
+                "🔒 YouTube blocked the cloud server IP (bot check).\n"
+                "Set YOUTUBE_COOKIES_TXT in Render env vars (or run the bot locally) to enable YouTube downloads."
+            )
+        return (
+            "🔒 This platform blocked the cloud server or requires login/cookies for this video.\n"
+            "Public Facebook, X/Twitter, and Reddit links usually work best without cookies."
+        )
+    if any(
+        k in low
+        for k in (
+            "no video formats found",
+            "requested format is not available",
+            "n challenge solving failed",
+            "javascript runtime",
+            "js runtime",
+            "po token",
+            "sabr",
+        )
+    ):
+        if is_youtube_url(url):
+            if used_cookies:
+                return (
+                    "⚠️ YouTube did not return any downloadable video formats for this link.\n"
+                    "Try refreshing YOUTUBE_COOKIES_TXT or downloading a different quality/clip."
+                )
+            return (
+                "⚠️ YouTube blocked downloadable formats on this server.\n"
+                "Set YOUTUBE_COOKIES_TXT in Render env vars (and ensure Node.js/Deno is available) and redeploy."
+            )
+        return "⚠️ No downloadable video format was found at that link."
+    if "drm" in low:
+        return "🔒 DRM-protected videos cannot be downloaded."
+    if any(k in low for k in ("video unavailable", "content isn't available", "unavailable")):
+        return "⚠️ This video is private, unavailable, or removed."
+    if "unsupported url" in low:
+        return "⚠️ That link is not a supported video page."
+    if isinstance(exc, VideoDownloadError):
+        return str(exc)
+    short = _strip_ytdlp_noise(msg) or type(exc).__name__
+    return f"⚠️ Could not download this video: {short}"
+
+
+_YOUTUBE_CLIENT_FALLBACKS_NO_COOKIES: tuple[list[str] | None, ...] = (
+    None,  # yt-dlp default first (uses visionos / tv_samsung / etc.)
     ["android_vr", "android"],
-    ["tv_simply", "tv"],
-    ["ios", "mweb", "web_safari"],
+    ["ios"],
+    ["mweb", "web_safari"],
+    ["tv_simply", "tv"],  # last: tv client can spuriously report DRM
 )
 
+_YOUTUBE_CLIENT_FALLBACKS_WITH_COOKIES: tuple[list[str] | None, ...] = (
+    None,
+    ["web_safari", "mweb"],
+    ["tv_simply", "tv"],
+)
 
-def _is_retryable_client_error(exc: Exception) -> bool:
-    """Return True if switching YouTube player client may succeed without cookies."""
+# Backwards-compatible alias
+_YOUTUBE_CLIENT_FALLBACKS = _YOUTUBE_CLIENT_FALLBACKS_NO_COOKIES
+
+
+def detect_js_runtimes() -> dict[str, dict[str, str]]:
+    """Detect installed JS runtimes supported by yt-dlp for YouTube EJS challenge solving."""
+    runtimes: dict[str, dict[str, str]] = {}
+    for name in ("deno", "node", "bun", "qjs", "quickjs"):
+        path = shutil.which(name)
+        if path:
+            key = "quickjs" if name == "qjs" else name
+            if key not in runtimes:
+                runtimes[key] = {"path": path}
+    return runtimes
+
+
+def _has_ytdlp_ejs() -> bool:
+    return importlib.util.find_spec("yt_dlp_ejs") is not None
+
+
+def _decode_cookies_content(raw: str) -> str:
+    """Decode raw Netscape cookies.txt text, literal-\\n escaped text, or base64-encoded text."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    # Handle single-line env vars with escaped newlines
+    if "\\n" in text and "\n" not in text:
+        candidate = text.replace("\\r\\n", "\n").replace("\\n", "\n").strip()
+        if "\t" in candidate or candidate.startswith("# Netscape"):
+            return candidate + "\n"
+    if "\t" in text or text.startswith("# Netscape") or text.startswith("# HTTP Cookie File"):
+        return text + "\n"
+    # Try base64 (common for pasting cookies.txt into Render env vars)
+    compact = re.sub(r"\s+", "", text)
+    try:
+        decoded = base64.b64decode(compact, validate=True).decode("utf-8", errors="ignore").strip()
+    except (binascii.Error, ValueError):
+        return ""
+    if "\t" in decoded or decoded.startswith("# Netscape") or decoded.startswith("# HTTP Cookie File"):
+        return decoded + "\n"
+    return ""
+
+
+def _resolve_cookie_source(
+    url: str,
+    *,
+    youtube_cookies_txt: str = "",
+    instagram_cookies_txt: str = "",
+    ytdlp_cookies_txt: str = "",
+    ytdlp_cookies_file: str = "",
+) -> tuple[str, str]:
+    """Return (env_name_label, decoded_cookies_content) for the target URL, or ('', '')."""
+    candidates: list[tuple[str, str]] = []
+    if is_youtube_url(url) and youtube_cookies_txt:
+        candidates.append(("YOUTUBE_COOKIES_TXT", youtube_cookies_txt))
+    elif _is_instagram_url(url) and instagram_cookies_txt:
+        candidates.append(("INSTAGRAM_COOKIES_TXT", instagram_cookies_txt))
+    if ytdlp_cookies_txt:
+        candidates.append(("YTDLP_COOKIES_TXT", ytdlp_cookies_txt))
+
+    for label, raw in candidates:
+        decoded = _decode_cookies_content(raw)
+        if decoded:
+            return label, decoded
+        logger.warning("Ignoring invalid %s content (expected Netscape cookies.txt or base64).", label)
+
+    if ytdlp_cookies_file:
+        path = Path(ytdlp_cookies_file)
+        if path.is_file():
+            try:
+                content = path.read_text(encoding="utf-8", errors="ignore")
+                if content.strip():
+                    return "YTDLP_COOKIES_FILE", content
+            except Exception as exc:
+                logger.warning("Could not read YTDLP_COOKIES_FILE (%s).", type(exc).__name__)
+    return "", ""
+
+
+def _is_retryable_client_error(exc: Exception, *, is_youtube: bool = False) -> bool:
+    """Return True if switching YouTube player client may succeed without aborting early."""
     low = str(exc or "").lower()
     permanent_markers = (
         "max-filesize",
         "larger than",
-        "drm",
         "unsupported url",
         "private video",
         "has been removed",
@@ -247,17 +426,26 @@ def _is_retryable_client_error(exc: Exception) -> bool:
     )
     if any(m in low for m in permanent_markers):
         return False
+    # Only treat DRM as immediately permanent outside YouTube multi-client fallbacks
+    # (YouTube's `tv` client can spuriously report "This video is DRM protected").
+    if "drm" in low:
+        return is_youtube
     retry_markers = (
         "sign in to confirm",
         "not a bot",
         "http error 403",
         "403: forbidden",
         "requested format is not available",
+        "no video formats found",
         "failed to extract",
         "player response",
         "bot",
         "unable to download webpage",
         "consent",
+        "challenge solving",
+        "po token",
+        "sabr",
+        "empty media response",
     )
     return any(m in low for m in retry_markers)
 
@@ -277,6 +465,10 @@ def _build_ydl_opts(
     tmpdir: Path,
     ffmpeg_path: str | None,
     youtube_clients: list[str] | None = None,
+    *,
+    cookiefile: Path | None = None,
+    force_ipv4: bool = True,
+    js_runtimes: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     if ffmpeg_path:
         fmt = (
@@ -318,16 +510,19 @@ def _build_ydl_opts(
         "allow_multiple_audio_streams": False,
         "enable_file_urls": False,
         "match_filter": _ssrf_filter,
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            )
-        },
     }
+    if force_ipv4:
+        opts["source_address"] = "0.0.0.0"
     if ffmpeg_path:
         opts["ffmpeg_location"] = ffmpeg_path
         opts["merge_output_format"] = "mp4"
+    if cookiefile is not None:
+        opts["cookiefile"] = str(cookiefile)
+    runtimes = js_runtimes if js_runtimes is not None else detect_js_runtimes()
+    if runtimes:
+        opts["js_runtimes"] = runtimes
+        if not _has_ytdlp_ejs():
+            opts["remote_components"] = ["ejs:github"]
     if youtube_clients:
         opts["extractor_args"] = {"youtube": {"player_client": list(youtube_clients)}}
     return opts
@@ -360,35 +555,81 @@ def _extract_with_ytdlp(url: str, opts: dict[str, Any]) -> Any:
         return ydl.extract_info(url, download=True)
 
 
-def _download_sync(url: str, tmpdir: Path) -> DownloadedVideo:
+def _download_sync(
+    url: str,
+    tmpdir: Path,
+    *,
+    youtube_cookies_txt: str = "",
+    instagram_cookies_txt: str = "",
+    ytdlp_cookies_txt: str = "",
+    ytdlp_cookies_file: str = "",
+    force_ipv4: bool = True,
+) -> DownloadedVideo:
     ffmpeg_path = get_ffmpeg_path()
-    attempts: tuple[list[str] | None, ...] = _YOUTUBE_CLIENT_FALLBACKS if is_youtube_url(url) else (None,)
+    js_runtimes = detect_js_runtimes()
+    cookie_label, cookie_content = _resolve_cookie_source(
+        url,
+        youtube_cookies_txt=youtube_cookies_txt,
+        instagram_cookies_txt=instagram_cookies_txt,
+        ytdlp_cookies_txt=ytdlp_cookies_txt,
+        ytdlp_cookies_file=ytdlp_cookies_file,
+    )
+    used_cookies = bool(cookie_content)
+    if is_youtube_url(url):
+        attempts: tuple[list[str] | None, ...] = (
+            _YOUTUBE_CLIENT_FALLBACKS_WITH_COOKIES if used_cookies else _YOUTUBE_CLIENT_FALLBACKS_NO_COOKIES
+        )
+    else:
+        attempts = (None,)
 
     info: Any = None
     last_exc: Exception | None = None
-    for idx, clients in enumerate(attempts):
-        if idx > 0:
-            _cleanup_dir_contents(tmpdir)
-        opts = _build_ydl_opts(tmpdir, ffmpeg_path, youtube_clients=clients)
-        try:
-            info = _extract_with_ytdlp(url, opts)
-            last_exc = None
-            break
-        except Exception as exc:
-            last_exc = exc
-            has_more = idx < len(attempts) - 1
-            if has_more and _is_retryable_client_error(exc):
-                logger.info(
-                    "YouTube client %s blocked/failed (%s); trying fallback %s",
-                    clients or "default",
-                    str(exc).splitlines()[0][:120],
-                    attempts[idx + 1],
-                )
-                continue
-            raise
+    non_drm_exc: Exception | None = None
+    with tempfile.TemporaryDirectory(prefix="ak_ck_") as cookie_tmpdir:
+        cookiefile: Path | None = None
+        if used_cookies:
+            cookiefile = Path(cookie_tmpdir) / "cookies.txt"
+            cookiefile.write_text(cookie_content, encoding="utf-8")
+            try:
+                os.chmod(cookiefile, 0o600)
+            except OSError:
+                pass
+            logger.info("Using %s cookies for %s download.", cookie_label, urlsplit(url).hostname or "video")
+
+        for idx, clients in enumerate(attempts):
+            if idx > 0:
+                _cleanup_dir_contents(tmpdir)
+            opts = _build_ydl_opts(
+                tmpdir,
+                ffmpeg_path,
+                youtube_clients=clients,
+                cookiefile=cookiefile,
+                force_ipv4=force_ipv4,
+                js_runtimes=js_runtimes,
+            )
+            try:
+                info = _extract_with_ytdlp(url, opts)
+                last_exc = None
+                non_drm_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if "drm" not in str(exc or "").lower():
+                    non_drm_exc = exc
+                has_more = idx < len(attempts) - 1
+                if has_more and _is_retryable_client_error(exc, is_youtube=is_youtube_url(url)):
+                    logger.info(
+                        "YouTube client %s blocked/failed (%s); trying fallback %s",
+                        clients or "default",
+                        _strip_ytdlp_noise(str(exc))[:120] or type(exc).__name__,
+                        attempts[idx + 1],
+                    )
+                    continue
+                raise
 
     if last_exc is not None:
-        raise last_exc
+        # Prefer reporting a non-DRM error (e.g. bot block / no formats) over a spurious tv-client DRM error
+        raise non_drm_exc or last_exc
 
     if not isinstance(info, dict):
         raise VideoDownloadError("⚠️ Could not extract video info from that link.")
@@ -445,13 +686,46 @@ class VideoDownloader:
         min_interval_seconds: float = MIN_DOWNLOAD_INTERVAL_SECONDS,
         max_bytes: int = MAX_TELEGRAM_BYTES,
         downloader_fn: Callable[[str, Path], DownloadedVideo] | None = None,
+        youtube_cookies_txt: str = "",
+        instagram_cookies_txt: str = "",
+        ytdlp_cookies_txt: str = "",
+        ytdlp_cookies_file: str = "",
+        force_ipv4: bool = True,
     ) -> None:
         self.timeout_seconds = timeout_seconds
         self.min_interval_seconds = min_interval_seconds
         self.max_bytes = max_bytes
-        self._downloader_fn = downloader_fn or _download_sync
+        self.youtube_cookies_txt = youtube_cookies_txt
+        self.instagram_cookies_txt = instagram_cookies_txt
+        self.ytdlp_cookies_txt = ytdlp_cookies_txt
+        self.ytdlp_cookies_file = ytdlp_cookies_file
+        self.force_ipv4 = force_ipv4
+        self._custom_downloader_fn = downloader_fn
         self._semaphore = asyncio.Semaphore(1)
         self._last_download_at: float = 0.0
+
+    def _has_cookies_for(self, url: str) -> bool:
+        label, _ = _resolve_cookie_source(
+            url,
+            youtube_cookies_txt=self.youtube_cookies_txt,
+            instagram_cookies_txt=self.instagram_cookies_txt,
+            ytdlp_cookies_txt=self.ytdlp_cookies_txt,
+            ytdlp_cookies_file=self.ytdlp_cookies_file,
+        )
+        return bool(label)
+
+    def _run_download(self, url: str, tmpdir: Path) -> DownloadedVideo:
+        if self._custom_downloader_fn is not None:
+            return self._custom_downloader_fn(url, tmpdir)
+        return _download_sync(
+            url,
+            tmpdir,
+            youtube_cookies_txt=self.youtube_cookies_txt,
+            instagram_cookies_txt=self.instagram_cookies_txt,
+            ytdlp_cookies_txt=self.ytdlp_cookies_txt,
+            ytdlp_cookies_file=self.ytdlp_cookies_file,
+            force_ipv4=self.force_ipv4,
+        )
 
     async def download_and_send(
         self,
@@ -476,7 +750,7 @@ class VideoDownloader:
                 tmpdir = Path(tmpdir_str)
                 try:
                     video = await asyncio.wait_for(
-                        asyncio.to_thread(self._downloader_fn, url, tmpdir),
+                        asyncio.to_thread(self._run_download, url, tmpdir),
                         timeout=self.timeout_seconds,
                     )
                 except asyncio.TimeoutError as exc:
@@ -487,7 +761,10 @@ class VideoDownloader:
                     raise
                 except Exception as exc:
                     logger.warning("Video download failed for %s: %s", url, exc)
-                    raise VideoDownloadError(_friendly_download_error(exc)) from exc
+                    used_cookies = self._has_cookies_for(url)
+                    raise VideoDownloadError(
+                        _friendly_download_error(exc, url=url, used_cookies=used_cookies)
+                    ) from exc
 
                 if video.file_size > self.max_bytes:
                     mb = video.file_size / (1024 * 1024)

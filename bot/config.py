@@ -81,6 +81,11 @@ class Settings:
     smtp_password: str = ""
     smtp_from_email: str = ""
     smtp_from_name: str = "AK Assistant"
+    youtube_cookies_txt: str = ""
+    instagram_cookies_txt: str = ""
+    ytdlp_cookies_txt: str = ""
+    ytdlp_cookies_file: str = ""
+    ytdlp_force_ipv4: bool = True
 
     @property
     def tz(self) -> ZoneInfo:
@@ -125,6 +130,9 @@ def load_settings(env_path: str | Path | None = None, require_secrets: bool = Tr
     grounding_raw = os.getenv("USE_SEARCH_GROUNDING", "false").strip().lower()
     use_search_grounding = grounding_raw in ("1", "true", "yes", "on")
 
+    force_ipv4_raw = os.getenv("YTDLP_FORCE_IPV4", "true").strip().lower()
+    ytdlp_force_ipv4 = force_ipv4_raw not in ("0", "false", "no", "off")
+
     return Settings(
         telegram_bot_token=token,
         telegram_chat_id=chat_id,
@@ -160,6 +168,11 @@ def load_settings(env_path: str | Path | None = None, require_secrets: bool = Tr
         smtp_password=os.getenv("SMTP_PASSWORD", "").strip(),
         smtp_from_email=os.getenv("SMTP_FROM_EMAIL", "").strip(),
         smtp_from_name=os.getenv("SMTP_FROM_NAME", "AK Assistant").strip() or "AK Assistant",
+        youtube_cookies_txt=os.getenv("YOUTUBE_COOKIES_TXT", "").strip(),
+        instagram_cookies_txt=os.getenv("INSTAGRAM_COOKIES_TXT", "").strip(),
+        ytdlp_cookies_txt=os.getenv("YTDLP_COOKIES_TXT", "").strip(),
+        ytdlp_cookies_file=os.getenv("YTDLP_COOKIES_FILE", "").strip(),
+        ytdlp_force_ipv4=ytdlp_force_ipv4,
     )
 
 

@@ -19,8 +19,11 @@ from bot.video_service import (
     DownloadedVideo,
     VideoDownloader,
     VideoDownloadError,
-    _friendly_download_error,
+    _build_ydl_opts,
+    _decode_cookies_content,
     _download_sync,
+    _friendly_download_error,
+    _resolve_cookie_source,
     extract_standalone_video_url,
     is_youtube_url,
     validate_video_url,
@@ -285,3 +288,110 @@ def test_non_youtube_url_uses_single_attempt(tmp_path: Path):
                 _download_sync("https://www.instagram.com/reel/abc/", tmp_path)
 
     assert calls == 1
+
+
+def test_youtube_spurious_drm_error_retries_and_succeeds(tmp_path: Path):
+    seen_clients: list[list[str] | None] = []
+
+    def fake_extract(url: str, opts: dict):
+        clients = opts.get("extractor_args", {}).get("youtube", {}).get("player_client")
+        seen_clients.append(clients)
+        if len(seen_clients) == 1:
+            raise Exception("ERROR: [youtube] abc: This video is DRM protected")
+        (tmp_path / "video.mp4").write_bytes(b"okvideo")
+        return {"title": "Clip", "extractor_key": "Youtube", "webpage_url": url, "height": 720, "duration": 5}
+
+    with patch("bot.video_service._extract_with_ytdlp", side_effect=fake_extract):
+        with patch("bot.video_service.get_ffmpeg_path", return_value=None):
+            vid = _download_sync("https://youtu.be/abc", tmp_path)
+
+    assert vid.title == "Clip"
+    assert seen_clients == [None, ["android_vr", "android"]]
+
+
+def test_friendly_errors_strip_ytdlp_and_guide_cookies():
+    yt_raw = Exception(
+        "ERROR: [youtube] jNQXAC9IVRw: No video formats found!; please report this issue on "
+        "https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. "
+        "Confirm you are on the latest version using yt-dlp -U"
+    )
+    msg = _friendly_download_error(yt_raw, url="https://youtu.be/jNQXAC9IVRw", used_cookies=False)
+    assert "yt-dlp" not in msg.lower()
+    assert "YOUTUBE_COOKIES_TXT" in msg
+
+    ig_raw = Exception(
+        "ERROR: [Instagram] C8x: Instagram sent an empty media response. "
+        "See https://github.com/yt-dlp/yt-dlp/wiki/FAQ"
+    )
+    ig_msg = _friendly_download_error(ig_raw, url="https://www.instagram.com/reel/C8x/", used_cookies=False)
+    assert "yt-dlp" not in ig_msg.lower()
+    assert "INSTAGRAM_COOKIES_TXT" in ig_msg
+
+    ig_expired = _friendly_download_error(ig_raw, url="https://www.instagram.com/reel/C8x/", used_cookies=True)
+    assert "expired" in ig_expired.lower()
+
+    unknown_raw = Exception(
+        "ERROR: [youtube] xyz: Weird failure; please report this issue on https://github.com/yt-dlp/yt-dlp/issues"
+    )
+    unknown_msg = _friendly_download_error(unknown_raw, url="https://youtu.be/xyz")
+    assert "yt-dlp" not in unknown_msg.lower()
+    assert "Weird failure" in unknown_msg
+
+
+def test_cookie_decoding_and_resolution_survives_retry(tmp_path: Path):
+    import base64
+
+    netscape = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t9999999999\tSID\tabc\n"
+    escaped = netscape.replace("\n", "\\n")
+    b64 = base64.b64encode(netscape.encode("utf-8")).decode("ascii")
+
+    assert "\tSID\t" in _decode_cookies_content(netscape)
+    assert "\tSID\t" in _decode_cookies_content(escaped)
+    assert "\tSID\t" in _decode_cookies_content(b64)
+    assert _decode_cookies_content("not valid cookies") == ""
+
+    label, content = _resolve_cookie_source(
+        "https://www.instagram.com/reel/abc/",
+        youtube_cookies_txt=netscape,
+        instagram_cookies_txt=b64,
+    )
+    assert label == "INSTAGRAM_COOKIES_TXT"
+    assert "\tSID\t" in content
+
+    # Verify cookiefile is preserved across retries and deleted afterward
+    cookie_paths: list[Path] = []
+
+    def fake_extract(url: str, opts: dict):
+        cf = Path(opts["cookiefile"])
+        assert cf.exists()
+        assert tmp_path not in cf.parents
+        cookie_paths.append(cf)
+        if len(cookie_paths) == 1:
+            (tmp_path / "video.mp4.part").write_bytes(b"partial")
+            raise Exception("HTTP Error 403: Forbidden")
+        (tmp_path / "video.mp4").write_bytes(b"okvideo")
+        return {"title": "AuthClip", "extractor_key": "Youtube", "webpage_url": url}
+
+    with patch("bot.video_service._extract_with_ytdlp", side_effect=fake_extract):
+        with patch("bot.video_service.get_ffmpeg_path", return_value=None):
+            vid = _download_sync(
+                "https://youtu.be/abc",
+                tmp_path,
+                youtube_cookies_txt=b64,
+            )
+
+    assert vid.title == "AuthClip"
+    assert len(cookie_paths) == 2
+    assert not cookie_paths[0].exists()
+
+
+def test_build_ydl_opts_js_runtime_ipv4_and_no_forced_ua(tmp_path: Path):
+    opts = _build_ydl_opts(
+        tmp_path,
+        None,
+        force_ipv4=True,
+        js_runtimes={"node": {"path": "node"}},
+    )
+    assert opts["source_address"] == "0.0.0.0"
+    assert opts["js_runtimes"] == {"node": {"path": "node"}}
+    assert "http_headers" not in opts

@@ -73,7 +73,13 @@ def build_application(settings: Settings) -> tuple[Application, ReminderSchedule
         use_search_grounding=settings.use_search_grounding,
     )
     tools = ToolRegistry(tool_ctx)
-    video_downloader = VideoDownloader()
+    video_downloader = VideoDownloader(
+        youtube_cookies_txt=settings.youtube_cookies_txt,
+        instagram_cookies_txt=settings.instagram_cookies_txt,
+        ytdlp_cookies_txt=settings.ytdlp_cookies_txt,
+        ytdlp_cookies_file=settings.ytdlp_cookies_file,
+        force_ipv4=settings.ytdlp_force_ipv4,
+    )
     health_server = HealthServer(port=settings.port, ping_fn=db.ping) if settings.port else None
 
     async def send_scheduled_text(bot: object, text: str) -> None:
