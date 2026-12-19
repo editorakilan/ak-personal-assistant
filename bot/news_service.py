@@ -128,8 +128,8 @@ class NewsService:
             if resp.status_code == 200:
                 return resp.text
             logger.warning("RSS feed returned HTTP %s for %s", resp.status_code, url)
-        except Exception:
-            logger.warning("Failed to fetch RSS feed %s", url)
+        except Exception as exc:
+            logger.warning("Failed to fetch RSS feed %s: %s", url, exc)
         return None
 
     def _match_watchlist(self, text: str, watchlist: list[str]) -> list[str]:
@@ -155,7 +155,7 @@ class NewsService:
             return items[:limit]
 
         headers = {"User-Agent": "Mozilla/5.0 (compatible; AK-Agent-NewsBot/1.0)"}
-        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True, headers=headers) as client:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as client:
             xml_results = await asyncio.gather(
                 *(self._fetch_feed_xml(client, url) for url in urls),
                 return_exceptions=False,
@@ -206,7 +206,9 @@ class NewsService:
         # Sort newest first, keeping 5 newest per category
         deduped.sort(key=lambda item: item.published_ts, reverse=True)
         top_items = deduped[: max(limit, 5)]
-        self.db.set_news_cache(cache_key, [asdict(i) for i in top_items])
+        # Don't cache empty results caused by transient network/feed failures
+        if top_items:
+            self.db.set_news_cache(cache_key, [asdict(i) for i in top_items])
         return top_items[:limit]
 
     async def collect_news(

@@ -5,7 +5,8 @@ from __future__ import annotations
 import csv
 import io
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -32,7 +33,8 @@ from bot.tools import ToolContext, ToolRegistry
 from tests.test_voice_and_reminders import FakeGeminiClient, make_settings
 
 
-SAMPLE_RSS_XML = """<?xml version="1.0" encoding="UTF-8" ?>
+_RSS_NOW = datetime.now(timezone.utc)
+SAMPLE_RSS_XML = f"""<?xml version="1.0" encoding="UTF-8" ?>
 <rss version="2.0">
   <channel>
     <title>Cinema &amp; Media Feed</title>
@@ -40,19 +42,19 @@ SAMPLE_RSS_XML = """<?xml version="1.0" encoding="UTF-8" ?>
       <title>Dolby Vision 2.0 expands to more post-production studios</title>
       <link>https://example.com/dolby-vision</link>
       <description>Dolby announced wider studio adoption across India and US.</description>
-      <pubDate>Fri, 11 Dec 2026 08:00:00 GMT</pubDate>
+      <pubDate>{format_datetime(_RSS_NOW - timedelta(hours=1), usegmt=True)}</pubDate>
     </item>
     <item>
       <title>Dolby Vision 2.0 expands to more post-production studios</title>
       <link>https://example.com/dolby-vision?utm_source=dup</link>
       <description>Duplicate link should be removed.</description>
-      <pubDate>Fri, 11 Dec 2026 07:30:00 GMT</pubDate>
+      <pubDate>{format_datetime(_RSS_NOW - timedelta(hours=2), usegmt=True)}</pubDate>
     </item>
     <item>
       <title>Short headline</title>
       <link>https://example.com/thin</link>
       <description></description>
-      <pubDate>Fri, 11 Dec 2026 06:00:00 GMT</pubDate>
+      <pubDate>{format_datetime(_RSS_NOW - timedelta(hours=3), usegmt=True)}</pubDate>
     </item>
   </channel>
 </rss>
