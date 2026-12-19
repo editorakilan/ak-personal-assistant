@@ -20,7 +20,9 @@ from bot.video_service import (
     VideoDownloader,
     VideoDownloadError,
     _friendly_download_error,
+    _download_sync,
     extract_standalone_video_url,
+    is_youtube_url,
     validate_video_url,
 )
 from tests.test_voice_and_reminders import FakeGeminiClient, make_settings
@@ -223,3 +225,63 @@ async def test_handlers_dl_and_auto_detect_video_link(tmp_path: Path):
     )
     mock_dl.download_and_send.assert_not_called()
     assert "Gemini replied to question!" in q_msg.reply_text.call_args[0][0]
+
+
+def test_youtube_client_fallback_retries_and_succeeds(tmp_path: Path):
+    assert is_youtube_url("https://youtu.be/abc") is True
+    assert is_youtube_url("https://www.youtube.com/watch?v=abc") is True
+    assert is_youtube_url("https://www.instagram.com/reel/abc/") is False
+
+    seen_clients: list[list[str] | None] = []
+
+    def fake_extract(url: str, opts: dict):
+        clients = opts.get("extractor_args", {}).get("youtube", {}).get("player_client")
+        seen_clients.append(clients)
+        if len(seen_clients) == 1:
+            # Drop a partial file that should be cleaned up before retry
+            (tmp_path / "video.mp4.part").write_bytes(b"partial")
+            raise Exception("Sign in to confirm you're not a bot")
+        assert not (tmp_path / "video.mp4.part").exists()
+        (tmp_path / "video.mp4").write_bytes(b"okvideo")
+        return {"title": "Clip", "extractor_key": "Youtube", "webpage_url": url, "height": 720, "duration": 5}
+
+    with patch("bot.video_service._extract_with_ytdlp", side_effect=fake_extract):
+        with patch("bot.video_service.get_ffmpeg_path", return_value=None):
+            vid = _download_sync("https://youtu.be/abc", tmp_path)
+
+    assert vid.title == "Clip"
+    assert vid.height == 720
+    assert seen_clients == [None, ["android_vr", "android"]]
+
+
+def test_youtube_permanent_error_does_not_retry(tmp_path: Path):
+    calls = 0
+
+    def fake_extract(url: str, opts: dict):
+        nonlocal calls
+        calls += 1
+        raise Exception("File is larger than max-filesize")
+
+    with patch("bot.video_service._extract_with_ytdlp", side_effect=fake_extract):
+        with patch("bot.video_service.get_ffmpeg_path", return_value=None):
+            with pytest.raises(Exception, match="max-filesize"):
+                _download_sync("https://youtu.be/big", tmp_path)
+
+    assert calls == 1
+
+
+def test_non_youtube_url_uses_single_attempt(tmp_path: Path):
+    calls = 0
+
+    def fake_extract(url: str, opts: dict):
+        nonlocal calls
+        calls += 1
+        assert "extractor_args" not in opts
+        raise Exception("Sign in to confirm you're not a bot")
+
+    with patch("bot.video_service._extract_with_ytdlp", side_effect=fake_extract):
+        with patch("bot.video_service.get_ffmpeg_path", return_value=None):
+            with pytest.raises(Exception, match="Sign in"):
+                _download_sync("https://www.instagram.com/reel/abc/", tmp_path)
+
+    assert calls == 1

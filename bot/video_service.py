@@ -215,7 +215,69 @@ def _friendly_download_error(exc: Exception) -> str:
     return f"⚠️ Could not download this video: {short}"
 
 
-def _build_ydl_opts(tmpdir: Path, ffmpeg_path: str | None) -> dict[str, Any]:
+def is_youtube_url(url: str) -> bool:
+    """Return True if URL hostname belongs to YouTube."""
+    try:
+        host = (urlsplit(url).hostname or "").strip().lower().rstrip(".")
+    except Exception:
+        return False
+    return any(host == d or host.endswith(f".{d}") for d in ("youtube.com", "youtu.be", "music.youtube.com"))
+
+
+_YOUTUBE_CLIENT_FALLBACKS: tuple[list[str] | None, ...] = (
+    None,  # yt-dlp default first
+    ["android_vr", "android"],
+    ["tv_simply", "tv"],
+    ["ios", "mweb", "web_safari"],
+)
+
+
+def _is_retryable_client_error(exc: Exception) -> bool:
+    """Return True if switching YouTube player client may succeed without cookies."""
+    low = str(exc or "").lower()
+    permanent_markers = (
+        "max-filesize",
+        "larger than",
+        "drm",
+        "unsupported url",
+        "private video",
+        "has been removed",
+        "video is no longer available",
+        "members-only",
+    )
+    if any(m in low for m in permanent_markers):
+        return False
+    retry_markers = (
+        "sign in to confirm",
+        "not a bot",
+        "http error 403",
+        "403: forbidden",
+        "requested format is not available",
+        "failed to extract",
+        "player response",
+        "bot",
+        "unable to download webpage",
+        "consent",
+    )
+    return any(m in low for m in retry_markers)
+
+
+def _cleanup_dir_contents(tmpdir: Path) -> None:
+    for item in tmpdir.iterdir():
+        try:
+            if item.is_file() or item.is_symlink():
+                item.unlink()
+            elif item.is_dir():
+                shutil.rmtree(item, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _build_ydl_opts(
+    tmpdir: Path,
+    ffmpeg_path: str | None,
+    youtube_clients: list[str] | None = None,
+) -> dict[str, Any]:
     if ffmpeg_path:
         fmt = (
             "bestvideo[filesize<46M][ext=mp4]+bestaudio[filesize<5M][ext=m4a]/"
@@ -266,6 +328,8 @@ def _build_ydl_opts(tmpdir: Path, ffmpeg_path: str | None) -> dict[str, Any]:
     if ffmpeg_path:
         opts["ffmpeg_location"] = ffmpeg_path
         opts["merge_output_format"] = "mp4"
+    if youtube_clients:
+        opts["extractor_args"] = {"youtube": {"player_client": list(youtube_clients)}}
     return opts
 
 
@@ -289,14 +353,42 @@ def _find_downloaded_file(tmpdir: Path) -> Path | None:
     return safe_candidates[0]
 
 
-def _download_sync(url: str, tmpdir: Path) -> DownloadedVideo:
+def _extract_with_ytdlp(url: str, opts: dict[str, Any]) -> Any:
     import yt_dlp  # type: ignore[import-untyped]
 
-    ffmpeg_path = get_ffmpeg_path()
-    opts = _build_ydl_opts(tmpdir, ffmpeg_path)
-
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+        return ydl.extract_info(url, download=True)
+
+
+def _download_sync(url: str, tmpdir: Path) -> DownloadedVideo:
+    ffmpeg_path = get_ffmpeg_path()
+    attempts: tuple[list[str] | None, ...] = _YOUTUBE_CLIENT_FALLBACKS if is_youtube_url(url) else (None,)
+
+    info: Any = None
+    last_exc: Exception | None = None
+    for idx, clients in enumerate(attempts):
+        if idx > 0:
+            _cleanup_dir_contents(tmpdir)
+        opts = _build_ydl_opts(tmpdir, ffmpeg_path, youtube_clients=clients)
+        try:
+            info = _extract_with_ytdlp(url, opts)
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            has_more = idx < len(attempts) - 1
+            if has_more and _is_retryable_client_error(exc):
+                logger.info(
+                    "YouTube client %s blocked/failed (%s); trying fallback %s",
+                    clients or "default",
+                    str(exc).splitlines()[0][:120],
+                    attempts[idx + 1],
+                )
+                continue
+            raise
+
+    if last_exc is not None:
+        raise last_exc
 
     if not isinstance(info, dict):
         raise VideoDownloadError("⚠️ Could not extract video info from that link.")
